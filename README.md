@@ -34,6 +34,15 @@ python -c "import torch; print(torch.cuda.is_available())"
 
 ## 解析の流れ
 
+プロジェクト方式:
+
+1. `create_project.py` で `projects/<name>/project.json` を作る
+2. `run_tracker.py --project <name>` で対象選手を選択して追跡する
+3. `calibrate_pitch.py --project <name>` でコート基準点をクリックする
+4. `analyze_track.py --project <name>` で距離、速度、軌跡、ヒートマップを出力する
+
+従来の単体ファイル方式:
+
 1. `data/input/` に `match.mp4` を置く
 2. `run_tracker.py` で対象選手を選択して追跡する
 3. `calibrate_pitch.py` でコート基準点をクリックしてピッチ座標変換を作る
@@ -41,7 +50,60 @@ python -c "import torch; print(torch.cuda.is_available())"
 
 ## 実行方法
 
+### 0. プロジェクト作成
+
+1試合ごとに `projects/<name>/` を作成し、動画、キャッシュ、出力、デバッグ画像をまとめて管理できます。
+
+```powershell
+python create_project.py --name match_001 --video data/input/match.mp4
+```
+
+デフォルトは容量節約のため、元動画をコピーせず参照パスだけを `project.json` に保存します。動画もプロジェクト内にコピーしたい場合:
+
+```powershell
+python create_project.py --name match_001 --video data/input/match.mp4 --copy-video
+```
+
+作成される構成:
+
+```text
+projects/match_001/
+  project.json
+  source/
+  cache/
+  outputs/
+  debug/
+    frames/
+```
+
+プロジェクト方式の実行例:
+
+```powershell
+python run_tracker.py --project match_001
+python calibrate_pitch.py --project match_001 --frame 0
+python analyze_track.py --project match_001
+```
+
+`run_tracker.py --project` は `project.json` から動画パス、モデル、デバイス、出力先を読みます。`--model yolov8s.pt` や `--device cpu` を付けると、その実行だけ上書きできます。
+
+プロジェクト方式の主な保存先:
+
+- `projects/match_001/cache/tracks_raw.csv`
+- `projects/match_001/cache/tracks_corrected.csv`: 手動修正用。存在する場合、分析時に優先されます
+- `projects/match_001/cache/lost_frames.csv`
+- `projects/match_001/cache/track_log.json`
+- `projects/match_001/cache/pitch_config.json`
+- `projects/match_001/outputs/result.mp4`
+- `projects/match_001/outputs/track_analyzed.csv`
+- `projects/match_001/outputs/pitch_trajectory.png`
+- `projects/match_001/outputs/heatmap.png`
+- `projects/match_001/outputs/speed_graph.png`
+- `projects/match_001/outputs/summary.json`
+- `projects/match_001/debug/frames/`: 対象選択フレームとlost時の確認画像
+
 ### 1. 選手追跡
+
+従来の単体ファイル方式:
 
 ```powershell
 python run_tracker.py --video data/input/match.mp4 --output data/output/result.mp4 --csv data/output/track.csv
@@ -77,6 +139,14 @@ python run_tracker.py --video data/input/match.mp4 --model yolov8s.pt
 
 ### 2. ピッチキャリブレーション
 
+プロジェクト方式:
+
+```powershell
+python calibrate_pitch.py --project match_001 --frame 0
+```
+
+従来の単体ファイル方式:
+
 ```powershell
 python calibrate_pitch.py --video data/input/match.mp4 --frame 0
 ```
@@ -102,6 +172,16 @@ python calibrate_pitch.py --video data/input/match.mp4 --world-points "0,0;105,0
 
 ### 3. 分析と可視化
 
+プロジェクト方式:
+
+```powershell
+python analyze_track.py --project match_001
+```
+
+`projects/match_001/cache/tracks_corrected.csv` が存在する場合は、それを優先して分析します。存在しない場合は `tracks_raw.csv` を使います。
+
+従来の単体ファイル方式:
+
 ```powershell
 python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_config.json --output-dir data/output
 ```
@@ -109,6 +189,8 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 `track.csv` を手で修正した後も、同じコマンドで再分析できます。
 
 ## 出力ファイル
+
+プロジェクト方式では、同じ種類のファイルが `projects/<name>/cache/` と `projects/<name>/outputs/` に保存され、主要パスとsummaryは `project.json` に反映されます。
 
 `run_tracker.py`:
 

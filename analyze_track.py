@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from src.analytics import analyze_track
+from src.project_io import (
+    get_project_paths,
+    load_project,
+    path_for_project_json,
+    resolve_project_path,
+    save_project,
+    utc_now_iso,
+)
+from src.utils import AppError, ensure_dir, print_error, print_info, save_json
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="追跡CSVをピッチ座標に変換し、距離・速度・可視化を出力する",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--project", help="projects/<name>/project.json を使う。例: --project match_001")
+    parser.add_argument("--csv", default="data/output/track.csv", help="run_tracker.py が出力した追跡CSV")
+    parser.add_argument("--pitch-config", default="config/pitch_config.json", help="calibrate_pitch.py が出力したJSON")
+    parser.add_argument("--output-dir", default="data/output", help="分析結果の出力フォルダ")
+    parser.add_argument("--output-csv", help="分析済みCSV。未指定なら output-dir/track_analyzed.csv")
+    parser.add_argument("--smoothing-window", type=int, default=5, help="速度推定の平滑化フレーム幅")
+    parser.add_argument("--max-speed-km-h", type=float, default=40.0, help="この値以上の速度を外れ値として補正するしきい値")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if not args.csv:
+        parser.print_help()
+        return 0
+
+    try:
+        project = None
+        project_dir = None
+        project_paths = None
+        if args.project:
+            project, project_dir = load_project(args.project)
+            project_paths = get_project_paths(project_dir)
+            corrected_csv = project_paths["tracks_corrected_csv"]
+            raw_csv = project_paths["tracks_raw_csv"]
+            args.csv = str(corrected_csv if corrected_csv.exists() else raw_csv)
+
+            pitch_config_value = (
+                project.get("pitch", {}).get("config_path")
+                or project.get("cache_paths", {}).get("pitch_config_json")
+                or str(project_paths["pitch_config_json"])
+            )
+            pitch_config_path = resolve_project_path(project_dir, pitch_config_value)
+            if pitch_config_path is None:
+                raise AppError("project.json に pitch_config.json のパスがありません。calibrate_pitch.py を実行してください。")
+            args.pitch_config = str(pitch_config_path)
+            args.output_dir = str(project_paths["outputs_dir"])
+            if not args.output_csv:
+                args.output_csv = str(project_paths["track_analyzed_csv"])
+
+        output_dir = Path(args.output_dir)
+        ensure_dir(output_dir)
+        output_csv = Path(args.output_csv) if args.output_csv else output_dir / "track_analyzed.csv"
+
+        df, summary = analyze_track(
+            track_csv=args.csv,
+            pitch_config_json=args.pitch_config,
+            output_csv=output_csv,
+            smoothing_window=args.smoothing_window,
+            max_speed_km_h=args.max_speed_km_h,
+        )
+
+        try:
+            from src.visualization import save_heatmap, save_pitch_trajectory, save_speed_graph
+        except ModuleNotFoundError as exc:
+            raise AppError(
+                "グラフ描画ライブラリを読み込めませんでした。\n"
+                "仮想環境を有効化し、pip install -r requirements.txt を実行してください。"
+            ) from exc
+
+        from src.utils import load_json
+
+        pitch_config = load_json(args.pitch_config)
+        pitch_width_m = float(pitch_config["pitch_width_m"])
+        pitch_height_m = float(pitch_config["pitch_height_m"])
+
+        save_pitch_trajectory(df, output_dir / "pitch_trajectory.png", pitch_width_m, pitch_height_m)
+        save_heatmap(df, output_dir / "heatmap.png", pitch_width_m, pitch_height_m)
+        save_speed_graph(df, output_dir / "speed_graph.png")
+        summary_path = output_dir / "summary.json"
+        save_json(summary_path, summary)
+
+        lost_df = df[df["lost_flag"].astype(bool)]
+        lost_df.to_csv(output_dir / "lost_frames.csv", index=False, encoding="utf-8-sig")
+
+        if project is not None and project_dir is not None and project_paths is not None:
+            project["output_paths"] = project.get("output_paths", {})
+            project["output_paths"].update(
+                {
+                    "track_analyzed_csv": path_for_project_json(project_dir, output_csv),
+                    "pitch_trajectory_png": path_for_project_json(project_dir, output_dir / "pitch_trajectory.png"),
+                    "heatmap_png": path_for_project_json(project_dir, output_dir / "heatmap.png"),
+                    "speed_graph_png": path_for_project_json(project_dir, output_dir / "speed_graph.png"),
+                    "summary_json": path_for_project_json(project_dir, summary_path),
+                }
+            )
+            project["analysis"] = {
+                "updated_at": utc_now_iso(),
+                "source_track_csv": path_for_project_json(project_dir, args.csv),
+                "pitch_config_path": path_for_project_json(project_dir, args.pitch_config),
+                "output_csv": path_for_project_json(project_dir, output_csv),
+                "smoothing_window": args.smoothing_window,
+                "max_speed_km_h": args.max_speed_km_h,
+            }
+            project["summary"] = summary
+            save_project(project_dir, project)
+
+        print_info(f"分析済みCSV: {output_csv}")
+        print_info(f"軌跡: {output_dir / 'pitch_trajectory.png'}")
+        print_info(f"ヒートマップ: {output_dir / 'heatmap.png'}")
+        print_info(f"速度グラフ: {output_dir / 'speed_graph.png'}")
+        print_info(f"summary: {output_dir / 'summary.json'}")
+        print_info(f"lost抽出CSV: {output_dir / 'lost_frames.csv'}")
+        print_info(f"総移動距離: {summary['total_distance_m']:.1f} m")
+        return 0
+    except AppError as exc:
+        print_error(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        print_error("ユーザー操作により中断しました。")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

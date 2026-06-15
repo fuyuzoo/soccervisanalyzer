@@ -1,0 +1,8 @@
+{
+  "image_points": [],
+  "world_points": [],
+  "homography_matrix": null,
+  "pitch_width_m": 105.0,
+  "pitch_height_m": 68.0,
+  "calibration_frame_index": 0
+}

@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from .player_tracker import TrackRecord
+from .utils import ensure_parent_dir
+
+
+def draw_tracking_overlay(
+    frame,
+    record: TrackRecord,
+    trajectory_points: list[tuple[int, int]],
+    frame_index: int,
+) -> None:
+    color = (0, 220, 255)
+    warning_color = (30, 30, 255)
+
+    for i in range(1, len(trajectory_points)):
+        cv2.line(frame, trajectory_points[i - 1], trajectory_points[i], (80, 240, 80), 2, cv2.LINE_AA)
+
+    cv2.putText(
+        frame,
+        f"Frame: {frame_index}",
+        (20, 36),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.85,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    if record.lost_flag:
+        cv2.putText(
+            frame,
+            "TARGET LOST - edit CSV or restart from another frame",
+            (20, 76),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            warning_color,
+            2,
+            cv2.LINE_AA,
+        )
+        return
+
+    x1 = int(record.bbox_x1 or 0)
+    y1 = int(record.bbox_y1 or 0)
+    x2 = int(record.bbox_x2 or 0)
+    y2 = int(record.bbox_y2 or 0)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
+    cv2.circle(frame, (int(record.foot_x or 0), int(record.foot_y or 0)), 5, (0, 255, 0), -1)
+    label = f"target id={record.track_id}"
+    if record.event:
+        label += f" {record.event}"
+    cv2.putText(
+        frame,
+        label,
+        (x1, max(24, y1 - 10)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.75,
+        color,
+        2,
+        cv2.LINE_AA,
+    )
+
+
+def save_pixel_trajectory(track_df: pd.DataFrame, output_path: str | Path, frame_width: int, frame_height: int) -> None:
+    ensure_parent_dir(output_path)
+    valid = (~track_df["lost_flag"].astype(bool)) & track_df["foot_x"].notna() & track_df["foot_y"].notna()
+    plt.figure(figsize=(10, 6))
+    plt.xlim(0, frame_width)
+    plt.ylim(frame_height, 0)
+    plt.xlabel("image x [px]")
+    plt.ylabel("image y [px]")
+    plt.title("Target player trajectory in video coordinates")
+    if valid.any():
+        plt.plot(track_df.loc[valid, "foot_x"], track_df.loc[valid, "foot_y"], color="#22a06b", linewidth=2)
+        plt.scatter(track_df.loc[valid, "foot_x"].iloc[0], track_df.loc[valid, "foot_y"].iloc[0], color="#1f77b4", label="start")
+        plt.scatter(track_df.loc[valid, "foot_x"].iloc[-1], track_df.loc[valid, "foot_y"].iloc[-1], color="#d62728", label="end")
+        plt.legend()
+    plt.grid(True, alpha=0.25)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=160)
+    plt.close()
+
+
+def save_pitch_trajectory(df: pd.DataFrame, output_path: str | Path, pitch_width_m: float, pitch_height_m: float) -> None:
+    ensure_parent_dir(output_path)
+    valid = df["pitch_x_m"].notna() & df["pitch_y_m"].notna() & (~df["lost_flag"].astype(bool))
+    plt.figure(figsize=(11, 7))
+    _draw_pitch_base(pitch_width_m, pitch_height_m)
+    if valid.any():
+        plt.plot(df.loc[valid, "pitch_x_m"], df.loc[valid, "pitch_y_m"], color="#e4572e", linewidth=2.2)
+        plt.scatter(df.loc[valid, "pitch_x_m"].iloc[0], df.loc[valid, "pitch_y_m"].iloc[0], color="#1f77b4", label="start", zorder=5)
+        plt.scatter(df.loc[valid, "pitch_x_m"].iloc[-1], df.loc[valid, "pitch_y_m"].iloc[-1], color="#d62728", label="end", zorder=5)
+        plt.legend(loc="upper right")
+    plt.title("Pitch trajectory")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=180)
+    plt.close()
+
+
+def save_heatmap(df: pd.DataFrame, output_path: str | Path, pitch_width_m: float, pitch_height_m: float) -> None:
+    ensure_parent_dir(output_path)
+    valid = df["pitch_x_m"].notna() & df["pitch_y_m"].notna() & (~df["lost_flag"].astype(bool))
+    plt.figure(figsize=(11, 7))
+    _draw_pitch_base(pitch_width_m, pitch_height_m)
+    if valid.any():
+        plt.hist2d(
+            df.loc[valid, "pitch_x_m"],
+            df.loc[valid, "pitch_y_m"],
+            bins=[40, 28],
+            range=[[0, pitch_width_m], [0, pitch_height_m]],
+            cmap="inferno",
+            alpha=0.78,
+        )
+        plt.colorbar(label="frame count")
+    plt.title("Target player heatmap")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=180)
+    plt.close()
+
+
+def save_speed_graph(df: pd.DataFrame, output_path: str | Path) -> None:
+    ensure_parent_dir(output_path)
+    plt.figure(figsize=(11, 4.8))
+    plt.plot(df["time_sec"], df["speed_km_h"], color="#2a6fbb", linewidth=1.8)
+    plt.xlabel("time [sec]")
+    plt.ylabel("speed [km/h]")
+    plt.title("Estimated speed")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=170)
+    plt.close()
+
+
+def _draw_pitch_base(pitch_width_m: float, pitch_height_m: float) -> None:
+    plt.xlim(0, pitch_width_m)
+    plt.ylim(pitch_height_m, 0)
+    plt.gca().set_aspect("equal", adjustable="box")
+    plt.xlabel("pitch x [m]")
+    plt.ylabel("pitch y [m]")
+    plt.plot([0, pitch_width_m, pitch_width_m, 0, 0], [0, 0, pitch_height_m, pitch_height_m, 0], color="#2c7a4b", linewidth=2)
+    plt.axvline(pitch_width_m / 2.0, color="#2c7a4b", linewidth=1.4)
+    center = plt.Circle((pitch_width_m / 2.0, pitch_height_m / 2.0), 9.15, color="#2c7a4b", fill=False, linewidth=1.4)
+    plt.gca().add_patch(center)
+    plt.grid(True, alpha=0.18)
