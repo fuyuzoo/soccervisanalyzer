@@ -3,7 +3,10 @@ __pycache__/
 *.py[cod]
 
 *.pt
+*.pth
 *.onnx
+*.engine
+checkpoints/
 
 data/input/*
 !data/input/.gitkeep
@@ -12,6 +15,8 @@ data/output/*
 
 projects/*
 !projects/.gitkeep
+projects/*/cache/sam_masks/
+projects/*/runs/*/cache/sam_masks/
 
 logs/*
 !logs/.gitkeep

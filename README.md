@@ -32,6 +32,38 @@ GPU確認:
 python -c "import torch; print(torch.cuda.is_available())"
 ```
 
+## SAM人物マスク検証 optional
+
+SAM1/SAM2は本体必須機能ではなく、人物マスク検証用のoptional機能として扱います。通常のトラッキング、分析、GUI、run管理は `requirements.txt` だけで動く前提です。
+
+SAM検証を行う場合だけ、別ブランチ・別環境で以下を追加してください。
+
+```powershell
+cd C:\Temp\soccervisanalyzer\soccer_player_tracker
+.\.venv\Scripts\activate
+pip install -r requirements-sam.txt
+```
+
+PyTorch/CUDAは環境差が大きいため、先に[PyTorch公式](https://pytorch.org/get-started/locally/)でWindows / Pip / Python / CUDAに合うものを入れてから `requirements-sam.txt` を入れてください。
+
+SAM checkpointはリポジトリにコミットしません。Meta公式のSAM1 checkpointを各自でダウンロードし、`checkpoints/` などローカルの除外済みフォルダに置いてください。
+
+実験例:
+
+```powershell
+python experiment_sam_mask.py --project projects/test-001 --run-name botsort_strict --frame 100 --sam-checkpoint checkpoints/sam_vit_b_01ec64.pth
+```
+
+`--run-name` は省略できます。run指定時は `projects/<name>/runs/<run-name>/cache/all_tracks.csv` を使い、結果も同じrun配下に保存します。run未指定時はproject直下の `cache/all_tracks.csv` を使います。
+
+出力:
+
+- `outputs/sam_mask_preview.png`
+- `cache/sam_mask_features.csv`
+- `cache/sam_mask_report.json`
+
+SAM1/SAM2はまず検証用途です。SAM3はライセンスと環境要件が重いため、本体統合せず、別ブランチ/別環境で後日検証します。詳細は `docs/sam_experiment_notes.md` と `docs/sam_research_report.md` を参照してください。
+
 ## GUIアプリの起動
 
 PySide6を使ったWindows向けGUI MVPを追加しています。現時点では既存CLIを内部でsubprocess実行する操作盤です。プロジェクト作成、トラッキング、キャリブレーション、分析、結果確認を1つの画面から実行できます。

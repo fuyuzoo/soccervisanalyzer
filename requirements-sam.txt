@@ -1,0 +1,6 @@
+# SAM検証用のoptional依存です。
+# 先に環境に合うPyTorch/CUDAをインストールしてください。
+# 例: https://pytorch.org/get-started/locally/
+
+git+https://github.com/facebookresearch/segment-anything.git
+pycocotools
