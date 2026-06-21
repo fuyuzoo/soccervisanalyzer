@@ -62,6 +62,37 @@ python experiment_sam_mask.py --project projects/test-001 --run-name botsort_str
 - `cache/sam_mask_features.csv`
 - `cache/sam_mask_report.json`
 
+SAMあり/なしの定量比較:
+
+```powershell
+python compare_sam_results.py --project projects/test-001 --run-name botsort_strict
+```
+
+比較には、通常トラッキングCSVとSAM補助ありトラッキングCSVが必要です。通常側は `tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_raw.csv` の順で自動選択します。SAM補助あり側は、run配下またはproject直下の `cache/tracks_sam_assisted.csv`、`cache/tracks_sam_interpolated.csv`、`cache/tracks_sam.csv` を探します。別名で保存している場合は `--sam-track-csv` で指定してください。
+
+```powershell
+python compare_sam_results.py --project projects/test-001 --run-name botsort_strict --sam-track-csv projects/test-001/runs/botsort_strict/cache/tracks_sam_assisted.csv
+```
+
+出力:
+
+- `outputs/sam_comparison_report.json`
+- `outputs/sam_comparison.png`
+
+比較項目:
+
+- `tracking_success_rate`
+- `lost_frame_count`
+- `lost_ratio`
+- `interpolated_frame_count`
+- `average_target_score`
+- `average_color_similarity`
+- `average_masked_color_similarity`
+- `processing_time_sec`
+- `fps_processed`
+
+グラフでは、target_score推移、lost発生箇所、補間箇所、SAM使用箇所を確認できます。SAM補助ありCSVがまだ無い場合は、何が足りないかを日本語で表示して終了します。`compare_sam_results.py` はSAMモデルをimportしないため、SAM未インストール環境でも実行できます。
+
 SAM1/SAM2はまず検証用途です。SAM3はライセンスと環境要件が重いため、本体統合せず、別ブランチ/別環境で後日検証します。詳細は `docs/sam_experiment_notes.md` と `docs/sam_research_report.md` を参照してください。
 
 ## GUIアプリの起動
