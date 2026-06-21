@@ -4,15 +4,17 @@ import argparse
 from pathlib import Path
 
 from src.analytics import analyze_track
-from src.project_io import (
+from src.project.project_io import (
+    ensure_project_dirs,
     get_project_paths,
     load_project,
     path_for_project_json,
     resolve_project_path,
     save_project,
+    update_project_run,
     utc_now_iso,
 )
-from src.utils import AppError, ensure_dir, print_error, print_info, save_json
+from src.utils import AppError, configure_utf8_stdio, ensure_dir, print_error, print_info, save_json
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--project", help="projects/<name>/project.json を使う。例: --project match_001")
+    parser.add_argument("--run-name", help="project/runs/<run-name>/ のtracksを優先し、結果もrun配下へ保存")
     parser.add_argument("--csv", default="data/output/track.csv", help="run_tracker.py が出力した追跡CSV")
     parser.add_argument("--pitch-config", default="config/pitch_config.json", help="calibrate_pitch.py が出力したJSON")
     parser.add_argument("--output-dir", default="data/output", help="分析結果の出力フォルダ")
@@ -31,6 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args()
     if not args.csv:
@@ -43,17 +47,25 @@ def main() -> int:
         project_paths = None
         if args.project:
             project, project_dir = load_project(args.project)
-            project_paths = get_project_paths(project_dir)
-            corrected_csv = project_paths["tracks_corrected_csv"]
-            raw_csv = project_paths["tracks_raw_csv"]
-            args.csv = str(corrected_csv if corrected_csv.exists() else raw_csv)
+            project_paths = ensure_project_dirs(project_dir, run_name=args.run_name) if args.run_name else get_project_paths(project_dir)
+            root_paths = get_project_paths(project_dir)
+            candidates = [
+                project_paths["tracks_corrected_csv"],
+                project_paths["tracks_interpolated_csv"],
+                project_paths["tracks_raw_csv"],
+                root_paths["tracks_corrected_csv"],
+                root_paths["tracks_interpolated_csv"],
+                root_paths["tracks_raw_csv"],
+            ]
+            args.csv = str(next((path for path in candidates if path.exists()), project_paths["tracks_raw_csv"]))
 
             pitch_config_value = (
                 project.get("pitch", {}).get("config_path")
                 or project.get("cache_paths", {}).get("pitch_config_json")
-                or str(project_paths["pitch_config_json"])
+                or str(root_paths["pitch_config_json"])
             )
-            pitch_config_path = resolve_project_path(project_dir, pitch_config_value)
+            run_pitch_config = project_paths["pitch_config_json"] if project_paths["pitch_config_json"].exists() else None
+            pitch_config_path = run_pitch_config or resolve_project_path(project_dir, pitch_config_value)
             if pitch_config_path is None:
                 raise AppError("project.json に pitch_config.json のパスがありません。calibrate_pitch.py を実行してください。")
             args.pitch_config = str(pitch_config_path)
@@ -97,25 +109,38 @@ def main() -> int:
         lost_df.to_csv(output_dir / "lost_frames.csv", index=False, encoding="utf-8-sig")
 
         if project is not None and project_dir is not None and project_paths is not None:
-            project["output_paths"] = project.get("output_paths", {})
-            project["output_paths"].update(
-                {
-                    "track_analyzed_csv": path_for_project_json(project_dir, output_csv),
-                    "pitch_trajectory_png": path_for_project_json(project_dir, output_dir / "pitch_trajectory.png"),
-                    "heatmap_png": path_for_project_json(project_dir, output_dir / "heatmap.png"),
-                    "speed_graph_png": path_for_project_json(project_dir, output_dir / "speed_graph.png"),
-                    "summary_json": path_for_project_json(project_dir, summary_path),
-                }
-            )
-            project["analysis"] = {
+            output_paths = {
+                "track_analyzed_csv": path_for_project_json(project_dir, output_csv),
+                "pitch_trajectory_png": path_for_project_json(project_dir, output_dir / "pitch_trajectory.png"),
+                "heatmap_png": path_for_project_json(project_dir, output_dir / "heatmap.png"),
+                "speed_graph_png": path_for_project_json(project_dir, output_dir / "speed_graph.png"),
+                "summary_json": path_for_project_json(project_dir, summary_path),
+            }
+            analysis = {
                 "updated_at": utc_now_iso(),
+                "run_name": args.run_name,
                 "source_track_csv": path_for_project_json(project_dir, args.csv),
                 "pitch_config_path": path_for_project_json(project_dir, args.pitch_config),
                 "output_csv": path_for_project_json(project_dir, output_csv),
                 "smoothing_window": args.smoothing_window,
                 "max_speed_km_h": args.max_speed_km_h,
             }
-            project["summary"] = summary
+            if args.run_name:
+                update_project_run(
+                    project,
+                    args.run_name,
+                    {
+                        "run_dir": path_for_project_json(project_dir, project_paths["run_dir"]),
+                        "output_paths": output_paths,
+                        "analysis": analysis,
+                        "summary": summary,
+                    },
+                )
+            else:
+                project["output_paths"] = project.get("output_paths", {})
+                project["output_paths"].update(output_paths)
+                project["analysis"] = analysis
+                project["summary"] = summary
             save_project(project_dir, project)
 
         print_info(f"分析済みCSV: {output_csv}")

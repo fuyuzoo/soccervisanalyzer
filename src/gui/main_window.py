@@ -1,0 +1,1637 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QPlainTextEdit,
+    QScrollArea,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QApplication,
+    QWidget,
+)
+
+from src.cli.commands import python_script_command
+from src.pitch_calibration import DEFAULT_RECOMMENDED_POINT_LABELS, PITCH_POINT_LABELS
+from src.project.project_io import get_project_paths, list_project_runs, load_project, resolve_project_path
+from src.utils import AppError
+
+from .video_preview import VideoPreviewWidget
+from .widgets import FilePicker, ImagePreviewWidget, KeyValuePanel, ReadOnlyTextBox, StatusLabel, SummaryCard
+from .worker import CommandWorker
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, project_root: Path) -> None:
+        super().__init__()
+        self.project_root = project_root
+        self.current_project: dict | None = None
+        self.current_project_dir: Path | None = None
+        self.worker: CommandWorker | None = None
+        self.command_history: list[str] = []
+        self.loaded_preview_video_path: Path | None = None
+        self.python_executable = self.resolve_python_executable()
+        self.environment_report_text = ""
+        self.environment_stdout_buffer = ""
+        self.environment_stderr_buffer = ""
+
+        self.setWindowTitle("Soccer Player Tracker MVP")
+        self._build_ui()
+        self._apply_dark_theme()
+        self.append_log(f"[INFO] 使用Python: {self.python_executable}")
+        self.append_log("[INFO] UTF-8確認: 日本語ログテスト")
+        self.refresh_project_list()
+        self.refresh_state()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(12, 12, 12, 12)
+
+        vertical_splitter = QSplitter(Qt.Orientation.Vertical)
+        top = QWidget()
+        top_layout = QHBoxLayout(top)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.step_list = QListWidget()
+        for title in ["Project", "Environment", "Tracking", "Calibration", "Analysis", "Results"]:
+            self.step_list.addItem(QListWidgetItem(title))
+        self.step_list.setFixedWidth(180)
+        self.step_list.currentRowChanged.connect(self._switch_page)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_project_page())
+        self.stack.addWidget(self._build_environment_page())
+        self.stack.addWidget(self._build_tracking_page())
+        self.stack.addWidget(self._build_calibration_page())
+        self.stack.addWidget(self._build_analysis_page())
+        self.stack.addWidget(self._build_results_page())
+
+        top_layout.addWidget(self.step_list)
+        top_layout.addWidget(self.stack, 1)
+
+        self.log_console = QPlainTextEdit()
+        self.log_console.setReadOnly(True)
+        self.log_console.setPlaceholderText("実行したコマンド、stdout、stderr、エラーがここに表示されます。")
+        log_group = QGroupBox("Log Console")
+        log_layout = QVBoxLayout(log_group)
+        self.python_path_label = QLabel(f"使用Python: {self.python_executable}")
+        self.python_path_label.setWordWrap(True)
+        log_layout.addWidget(self.python_path_label)
+        log_layout.addWidget(self.log_console)
+
+        vertical_splitter.addWidget(top)
+        vertical_splitter.addWidget(log_group)
+        vertical_splitter.setSizes([560, 220])
+        root_layout.addWidget(vertical_splitter)
+
+        self.setCentralWidget(central)
+        self.step_list.setCurrentRow(0)
+
+    def resolve_python_executable(self) -> str:
+        venv_python = self.project_root / ".venv" / "Scripts" / "python.exe"
+        if venv_python.exists():
+            return str(venv_python)
+        return sys.executable
+
+    def _build_project_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        create_box = QGroupBox("新規プロジェクト作成")
+        create_layout = QFormLayout(create_box)
+        self.project_name_edit = QComboBox()
+        self.project_name_edit.setEditable(True)
+        self.project_name_edit.lineEdit().setPlaceholderText("match_001")
+        self.video_picker = FilePicker("動画ファイルを選択", "Video files (*.mp4 *.mov *.avi);;All files (*.*)")
+        self.copy_video_check = QCheckBox("元動画を project/source/ にコピーする")
+        self.create_project_button = QPushButton("プロジェクト作成")
+        self.create_project_button.clicked.connect(self.create_project)
+        create_layout.addRow("プロジェクト名", self.project_name_edit)
+        create_layout.addRow("動画ファイル", self.video_picker)
+        create_layout.addRow("", self.copy_video_check)
+        create_layout.addRow("", self.create_project_button)
+
+        open_box = QGroupBox("既存プロジェクトを開く")
+        open_layout = QHBoxLayout(open_box)
+        self.project_combo = QComboBox()
+        self.refresh_projects_button = QPushButton("更新")
+        self.open_project_button = QPushButton("開く")
+        self.open_project_json_button = QPushButton("project.jsonを選択")
+        self.refresh_projects_button.clicked.connect(self.refresh_project_list)
+        self.open_project_button.clicked.connect(self.open_selected_project)
+        self.open_project_json_button.clicked.connect(self.open_project_json_dialog)
+        open_layout.addWidget(self.project_combo, 1)
+        open_layout.addWidget(self.refresh_projects_button)
+        open_layout.addWidget(self.open_project_button)
+        open_layout.addWidget(self.open_project_json_button)
+
+        self.project_overview = KeyValuePanel(
+            "project.json 概要",
+            [
+                ("project_name", "project_name"),
+                ("video_path", "video_path"),
+                ("original_video_path", "original_video_path"),
+                ("fps", "fps"),
+                ("frame_size", "frame"),
+                ("total_frames", "total_frames"),
+                ("model", "model"),
+                ("device", "device"),
+                ("tracker", "tracker"),
+            ],
+        )
+        self.project_json_view = ReadOnlyTextBox("project.jsonの内容")
+        self.project_json_view.setMinimumHeight(180)
+
+        layout.addWidget(create_box)
+        layout.addWidget(open_box)
+        layout.addWidget(self.project_overview)
+        layout.addWidget(self.project_json_view, 1)
+        return page
+
+    def _build_environment_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        action_box = QGroupBox("環境診断")
+        action_layout = QHBoxLayout(action_box)
+        self.environment_run_button = QPushButton("環境診断を実行")
+        self.environment_copy_button = QPushButton("診断結果をコピー")
+        self.environment_save_button = QPushButton("診断結果をlogs/environment_check.txtに保存")
+        self.environment_run_button.clicked.connect(self.run_environment_check)
+        self.environment_copy_button.clicked.connect(self.copy_environment_report)
+        self.environment_save_button.clicked.connect(self.save_environment_report)
+        action_layout.addWidget(self.environment_run_button)
+        action_layout.addWidget(self.environment_copy_button)
+        action_layout.addWidget(self.environment_save_button)
+        action_layout.addStretch(1)
+
+        self.environment_panel = KeyValuePanel(
+            "診断概要",
+            [
+                ("python", "使用Python"),
+                ("python_version", "Python version"),
+                ("torch_version", "torch version"),
+                ("cuda_available", "CUDA available"),
+                ("gpu_name", "GPU name"),
+                ("ultralytics_version", "ultralytics version"),
+                ("opencv_version", "opencv version"),
+                ("project_root", "プロジェクトルート"),
+                ("venv_exists", ".venv存在確認"),
+                ("requirements", "requirements主要ライブラリ確認"),
+            ],
+        )
+        self.environment_output = ReadOnlyTextBox("環境診断結果")
+        self.environment_output.setMinimumHeight(240)
+        self.environment_panel.set_values(
+            {
+                "python": self.python_executable,
+                "project_root": self.project_root,
+                "venv_exists": "あり" if (self.project_root / ".venv").exists() else "なし",
+            }
+        )
+
+        layout.addWidget(action_box)
+        layout.addWidget(self.environment_panel)
+        layout.addWidget(self.environment_output, 1)
+        return page
+
+    def _build_tracking_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        form_box = QGroupBox("トラッキング実行")
+        form = QFormLayout(form_box)
+        self.tracking_project_label = QLabel("プロジェクト未選択")
+        self.tracking_run_name_combo = QComboBox()
+        self.tracking_run_name_combo.setEditable(True)
+        self.tracking_run_name_combo.lineEdit().setPlaceholderText("例: yolo_s_botsort_strict")
+        self.tracking_run_name_combo.currentTextChanged.connect(self.refresh_state)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.addItems(["yolov8n.pt", "yolov8s.pt"])
+        self.device_combo = QComboBox()
+        self.device_combo.addItems(["cpu", "cuda"])
+        self.tracker_combo = QComboBox()
+        self.tracker_combo.setEditable(True)
+        self.tracker_combo.addItems(["bytetrack.yaml", "botsort.yaml"])
+        self.imgsz_spin = QSpinBox()
+        self.imgsz_spin.setRange(320, 4096)
+        self.imgsz_spin.setSingleStep(32)
+        self.imgsz_spin.setValue(1280)
+        self.conf_spin = QDoubleSpinBox()
+        self.conf_spin.setRange(0.01, 0.99)
+        self.conf_spin.setSingleStep(0.05)
+        self.conf_spin.setDecimals(2)
+        self.conf_spin.setValue(0.25)
+        self.iou_spin = QDoubleSpinBox()
+        self.iou_spin.setRange(0.10, 0.99)
+        self.iou_spin.setSingleStep(0.05)
+        self.iou_spin.setDecimals(2)
+        self.iou_spin.setValue(0.70)
+        self.target_team_combo = QComboBox()
+        self.target_team_combo.addItems(["team_a", "team_b"])
+        self.max_pixel_jump_spin = QSpinBox()
+        self.max_pixel_jump_spin.setRange(0, 100000)
+        self.max_pixel_jump_spin.setSpecialValueText("0 = auto")
+        self.max_pixel_jump_spin.setValue(0)
+        self.min_target_score_spin = QDoubleSpinBox()
+        self.min_target_score_spin.setRange(0.05, 0.99)
+        self.min_target_score_spin.setSingleStep(0.05)
+        self.min_target_score_spin.setDecimals(2)
+        self.min_target_score_spin.setValue(0.45)
+        self.referee_filter_check = QCheckBox("referee filter ON")
+        self.referee_filter_check.setChecked(True)
+        self.team_filter_check = QCheckBox("team filter ON")
+        self.team_filter_check.setChecked(True)
+        self.strict_target_lock_check = QCheckBox("strict target lock ON")
+        self.strict_target_lock_check.setChecked(False)
+        self.debug_frames_check = QCheckBox("debug frame保存 ON")
+        self.debug_frames_check.setChecked(True)
+        self.start_frame_spin = QSpinBox()
+        self.start_frame_spin.setRange(0, 2_000_000_000)
+        self.max_frames_spin = QSpinBox()
+        self.max_frames_spin.setRange(0, 2_000_000_000)
+        self.max_frames_spin.setSpecialValueText("0 = 最後まで")
+        self.run_tracking_button = QPushButton("トラッキング実行")
+        self.run_tracking_button.clicked.connect(self.run_tracking)
+        form.addRow("Project", self.tracking_project_label)
+        form.addRow("run name", self.tracking_run_name_combo)
+        form.addRow("model", self.model_combo)
+        form.addRow("device", self.device_combo)
+        form.addRow("tracker", self.tracker_combo)
+        form.addRow("imgsz", self.imgsz_spin)
+        form.addRow("conf", self.conf_spin)
+        form.addRow("iou", self.iou_spin)
+        form.addRow("target team", self.target_team_combo)
+        form.addRow("max pixel jump", self.max_pixel_jump_spin)
+        form.addRow("min target score", self.min_target_score_spin)
+        form.addRow("", self.referee_filter_check)
+        form.addRow("", self.team_filter_check)
+        form.addRow("", self.strict_target_lock_check)
+        form.addRow("", self.debug_frames_check)
+        form.addRow("start-frame", self.start_frame_spin)
+        form.addRow("max-frames", self.max_frames_spin)
+        form.addRow("", self.run_tracking_button)
+
+        self.tracking_status = KeyValuePanel(
+            "状態",
+            [
+                ("result_exists", "result.mp4"),
+                ("tracks_exists", "tracks_raw.csv"),
+                ("all_tracks_exists", "all_tracks.csv"),
+                ("lost_exists", "lost_frames.csv"),
+                ("target_profile_exists", "target_profile.json"),
+                ("target_team", "target_team"),
+                ("tracking_success_rate", "tracking_success_rate"),
+                ("lost_frame_count", "lost_frame_count"),
+            ],
+        )
+
+        self.video_preview = VideoPreviewWidget()
+        self.video_preview.start_frame_requested.connect(self.set_start_frame_from_preview)
+        self.video_preview.calibration_frame_requested.connect(self.set_calibration_frame_from_preview)
+
+        layout.addWidget(form_box)
+        layout.addWidget(self.tracking_status)
+        layout.addWidget(self.video_preview, 1)
+        return page
+
+    def _build_calibration_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        form_box = QGroupBox("ピッチキャリブレーション")
+        form = QFormLayout(form_box)
+        self.calibration_project_label = QLabel("プロジェクト未選択")
+        self.calibration_frame_spin = QSpinBox()
+        self.calibration_frame_spin.setRange(0, 2_000_000_000)
+        self.calibration_point_combo = QComboBox()
+        self.calibration_point_combo.addItems(PITCH_POINT_LABELS)
+        self.add_calibration_point_button = QPushButton("点名を追加")
+        self.undo_calibration_point_button = QPushButton("undo last point")
+        self.clear_calibration_points_button = QPushButton("clear points")
+        self.add_calibration_point_button.clicked.connect(self.add_calibration_point_label)
+        self.undo_calibration_point_button.clicked.connect(self.undo_calibration_point_label)
+        self.clear_calibration_points_button.clicked.connect(self.clear_calibration_point_labels)
+        self.calibration_points_list = QListWidget()
+        self.calibration_points_list.setMinimumHeight(140)
+        for label in DEFAULT_RECOMMENDED_POINT_LABELS:
+            self.calibration_points_list.addItem(label)
+        self.run_calibration_button = QPushButton("キャリブレーション実行")
+        self.run_calibration_button.clicked.connect(self.run_calibration)
+        self.pitch_config_status = StatusLabel()
+        point_button_row = QWidget()
+        point_button_layout = QHBoxLayout(point_button_row)
+        point_button_layout.setContentsMargins(0, 0, 0, 0)
+        point_button_layout.addWidget(self.add_calibration_point_button)
+        point_button_layout.addWidget(self.undo_calibration_point_button)
+        point_button_layout.addWidget(self.clear_calibration_points_button)
+        self.calibration_quality_panel = KeyValuePanel(
+            "キャリブレーション品質",
+            [
+                ("calibration_quality", "calibration_quality"),
+                ("reprojection_error_mean", "reprojection_error_mean"),
+                ("reprojection_error_max", "reprojection_error_max"),
+                ("inlier_count", "inlier_count"),
+                ("outlier_count", "outlier_count"),
+            ],
+        )
+        form.addRow("Project", self.calibration_project_label)
+        form.addRow("calibration frame", self.calibration_frame_spin)
+        form.addRow("基準点", self.calibration_point_combo)
+        form.addRow("", point_button_row)
+        form.addRow("クリック順", self.calibration_points_list)
+        form.addRow("pitch_config.json", self.pitch_config_status)
+        form.addRow("", self.run_calibration_button)
+
+        layout.addWidget(form_box)
+        layout.addWidget(self.calibration_quality_panel)
+        layout.addStretch(1)
+        return page
+
+    def _build_analysis_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        action_box = QGroupBox("分析")
+        action_layout = QHBoxLayout(action_box)
+        self.analysis_project_label = QLabel("プロジェクト未選択")
+        self.analysis_run_combo = QComboBox()
+        self.analysis_run_combo.currentIndexChanged.connect(self.refresh_state)
+        self.run_analysis_button = QPushButton("分析実行")
+        self.run_comparison_button = QPushButton("比較レポート生成")
+        self.run_analysis_button.clicked.connect(self.run_analysis)
+        self.run_comparison_button.clicked.connect(self.run_comparison)
+        action_layout.addWidget(QLabel("Project"))
+        action_layout.addWidget(self.analysis_project_label, 1)
+        action_layout.addWidget(QLabel("Run"))
+        action_layout.addWidget(self.analysis_run_combo)
+        action_layout.addWidget(self.run_comparison_button)
+        action_layout.addWidget(self.run_analysis_button)
+
+        interpolation_box = QGroupBox("Lost補間")
+        interpolation_form = QFormLayout(interpolation_box)
+        self.interpolation_max_gap_spin = QSpinBox()
+        self.interpolation_max_gap_spin.setRange(1, 10000)
+        self.interpolation_max_gap_spin.setValue(15)
+        self.interpolation_smooth_window_spin = QSpinBox()
+        self.interpolation_smooth_window_spin.setRange(1, 101)
+        self.interpolation_smooth_window_spin.setSingleStep(2)
+        self.interpolation_smooth_window_spin.setValue(5)
+        self.run_interpolation_button = QPushButton("Lost補間を実行")
+        self.run_interpolation_button.clicked.connect(self.run_interpolation)
+        self.interpolation_status = StatusLabel()
+        interpolation_form.addRow("max_gap_frames", self.interpolation_max_gap_spin)
+        interpolation_form.addRow("smooth_window", self.interpolation_smooth_window_spin)
+        interpolation_form.addRow("tracks_interpolated.csv", self.interpolation_status)
+        interpolation_form.addRow("", self.run_interpolation_button)
+
+        clips_box = QGroupBox("自動クリップ生成")
+        clips_form = QFormLayout(clips_box)
+        self.clip_pre_sec_spin = QDoubleSpinBox()
+        self.clip_pre_sec_spin.setRange(0.0, 60.0)
+        self.clip_pre_sec_spin.setSingleStep(0.5)
+        self.clip_pre_sec_spin.setDecimals(1)
+        self.clip_pre_sec_spin.setValue(3.0)
+        self.clip_post_sec_spin = QDoubleSpinBox()
+        self.clip_post_sec_spin.setRange(0.0, 60.0)
+        self.clip_post_sec_spin.setSingleStep(0.5)
+        self.clip_post_sec_spin.setDecimals(1)
+        self.clip_post_sec_spin.setValue(3.0)
+        self.run_clips_button = QPushButton("クリップ生成")
+        self.run_clips_button.clicked.connect(self.run_generate_clips)
+        self.clips_status = StatusLabel()
+        clips_form.addRow("pre-sec", self.clip_pre_sec_spin)
+        clips_form.addRow("post-sec", self.clip_post_sec_spin)
+        clips_form.addRow("clips_manifest.json", self.clips_status)
+        clips_form.addRow("", self.run_clips_button)
+
+        self.summary_panel = KeyValuePanel(
+            "summary.json",
+            [
+                ("total_distance_m", "total_distance_m"),
+                ("max_speed_km_h", "max_speed_km_h"),
+                ("average_speed_km_h", "average_speed_km_h"),
+                ("tracking_success_rate", "tracking_success_rate"),
+            ],
+        )
+        self.output_images_list = QListWidget()
+        self.output_images_list.setMinimumHeight(140)
+        image_box = QGroupBox("outputs内の画像ファイル")
+        image_layout = QVBoxLayout(image_box)
+        image_layout.addWidget(self.output_images_list)
+
+        layout.addWidget(action_box)
+        layout.addWidget(interpolation_box)
+        layout.addWidget(clips_box)
+        layout.addWidget(self.summary_panel)
+        layout.addWidget(image_box, 1)
+        return page
+
+    def _build_results_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+
+        button_row = QHBoxLayout()
+        self.reload_results_button = QPushButton("再読み込み")
+        self.open_project_folder_button = QPushButton("project folderを開く")
+        self.open_outputs_folder_button = QPushButton("outputs folderを開く")
+        self.open_cache_folder_button = QPushButton("cache folderを開く")
+        self.open_clips_folder_button = QPushButton("clips folderを開く")
+        self.open_run_folder_button = QPushButton("run folderを開く")
+        self.open_result_video_button = QPushButton("動画を開く")
+        self.results_run_combo = QComboBox()
+        self.results_run_combo.currentIndexChanged.connect(self.refresh_state)
+        self.reload_results_button.clicked.connect(self.reload_results)
+        self.open_project_folder_button.clicked.connect(self.open_project_folder)
+        self.open_outputs_folder_button.clicked.connect(self.open_outputs_folder)
+        self.open_cache_folder_button.clicked.connect(self.open_cache_folder)
+        self.open_clips_folder_button.clicked.connect(self.open_clips_folder)
+        self.open_run_folder_button.clicked.connect(self.open_run_folder)
+        self.open_result_video_button.clicked.connect(self.open_result_video)
+        button_row.addWidget(self.reload_results_button)
+        button_row.addWidget(QLabel("Run"))
+        button_row.addWidget(self.results_run_combo)
+        button_row.addWidget(self.open_project_folder_button)
+        button_row.addWidget(self.open_outputs_folder_button)
+        button_row.addWidget(self.open_cache_folder_button)
+        button_row.addWidget(self.open_clips_folder_button)
+        button_row.addWidget(self.open_run_folder_button)
+        button_row.addWidget(self.open_result_video_button)
+        button_row.addStretch(1)
+
+        self.results_project_label = QLabel("プロジェクト未選択")
+        layout.addWidget(self.results_project_label)
+        layout.addLayout(button_row)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+
+        self.result_cards = {
+            "tracking_success_rate": SummaryCard("tracking_success_rate"),
+            "total_distance_m": SummaryCard("total_distance_m", "m"),
+            "max_speed_km_h": SummaryCard("max_speed_km_h", "km/h"),
+            "average_speed_km_h": SummaryCard("average_speed_km_h", "km/h"),
+            "lost_frame_count": SummaryCard("lost_frame_count"),
+            "total_processed_frames": SummaryCard("total_processed_frames"),
+        }
+        self.comparison_cards = {
+            "raw_total_frames": SummaryCard("raw frames"),
+            "raw_lost_frame_count": SummaryCard("raw lost"),
+            "interpolated_lost_frame_count": SummaryCard("interpolated lost"),
+            "lost_reduction_interpolated": SummaryCard("lost reduction"),
+            "interpolated_frame_count": SummaryCard("interpolated frames"),
+            "raw_success_rate": SummaryCard("raw success"),
+            "interpolated_success_rate": SummaryCard("interpolated success"),
+            "raw_total_distance_m": SummaryCard("raw distance", "m"),
+            "interpolated_total_distance_m": SummaryCard("interpolated distance", "m"),
+            "interpolated_max_speed_km_h": SummaryCard("interpolated max speed", "km/h"),
+            "interpolated_average_speed_km_h": SummaryCard("interpolated avg speed", "km/h"),
+            "interpolated_speed_outlier_count": SummaryCard("interpolated speed outliers"),
+            "interpolated_max_jump_distance": SummaryCard("interpolated max jump"),
+        }
+        cards_box = QGroupBox("概要")
+        cards_layout = QGridLayout(cards_box)
+        for index, card in enumerate(self.result_cards.values()):
+            cards_layout.addWidget(card, index // 3, index % 3)
+        comparison_box = QGroupBox("比較レポート")
+        comparison_layout = QGridLayout(comparison_box)
+        for index, card in enumerate(self.comparison_cards.values()):
+            comparison_layout.addWidget(card, index // 3, index % 3)
+
+        self.results_overview = KeyValuePanel(
+            "JSON概要",
+            [
+                ("project_name", "project_name"),
+                ("model", "model"),
+                ("device", "device"),
+                ("fps", "fps"),
+                ("total_frames", "total_frames"),
+                ("result_video", "result.mp4"),
+                ("summary_json", "summary.json"),
+                ("track_log_json", "track_log.json"),
+                ("track_comparison_report_json", "track_comparison_report.json"),
+                ("clips_manifest_json", "clips_manifest.json"),
+                ("pitch_calibration_overlay_png", "pitch_calibration_overlay.png"),
+                ("pitch_warp_preview_png", "pitch_warp_preview.png"),
+            ],
+        )
+
+        image_box = QGroupBox("画像プレビュー")
+        image_layout = QGridLayout(image_box)
+        self.result_image_previews = {
+            "pitch_calibration_overlay_png": ImagePreviewWidget("pitch_calibration_overlay.png"),
+            "pitch_warp_preview_png": ImagePreviewWidget("pitch_warp_preview.png"),
+            "track_comparison_png": ImagePreviewWidget("track_comparison.png"),
+            "pitch_trajectory_png": ImagePreviewWidget("pitch_trajectory.png"),
+            "interpolated_trajectory_png": ImagePreviewWidget("interpolated_trajectory.png"),
+            "heatmap_png": ImagePreviewWidget("heatmap.png"),
+            "speed_graph_png": ImagePreviewWidget("speed_graph.png"),
+            "trajectory_png": ImagePreviewWidget("trajectory.png"),
+        }
+        for index, preview in enumerate(self.result_image_previews.values()):
+            image_layout.addWidget(preview, index // 2, index % 2)
+
+        self.result_files_list = QListWidget()
+        self.runs_list = QListWidget()
+        self.runs_list.setMinimumHeight(100)
+        self.clips_manifest_list = QListWidget()
+        self.clips_manifest_list.setMinimumHeight(140)
+        self.command_history_box = ReadOnlyTextBox("実行したコマンド履歴")
+        self.command_history_box.setMinimumHeight(160)
+
+        content_layout.addWidget(cards_box)
+        content_layout.addWidget(comparison_box)
+        content_layout.addWidget(self.results_overview)
+        content_layout.addWidget(image_box)
+        content_layout.addWidget(QLabel("runs一覧"))
+        content_layout.addWidget(self.runs_list)
+        content_layout.addWidget(QLabel("生成クリップ"))
+        content_layout.addWidget(self.clips_manifest_list)
+        content_layout.addWidget(QLabel("主要ファイル"))
+        content_layout.addWidget(self.result_files_list)
+        content_layout.addWidget(QLabel("コマンド履歴"))
+        content_layout.addWidget(self.command_history_box)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+        return page
+
+    def _switch_page(self, row: int) -> None:
+        if row >= 0:
+            self.stack.setCurrentIndex(row)
+
+    def refresh_project_list(self) -> None:
+        self.project_combo.clear()
+        projects_root = self.project_root / "projects"
+        if not projects_root.exists():
+            return
+        for project_json in sorted(projects_root.glob("*/project.json")):
+            self.project_combo.addItem(project_json.parent.name, str(project_json.parent))
+
+    def create_project(self) -> None:
+        name = self.project_name_edit.currentText().strip()
+        video = self.video_picker.path()
+        if not name:
+            self.warn("プロジェクト名を入力してください。")
+            return
+        if not video:
+            self.warn("動画ファイルを選択してください。")
+            return
+        command = python_script_command(self.python_executable, "create_project.py", "--name", name, "--video", video)
+        if self.copy_video_check.isChecked():
+            command.append("--copy-video")
+        self.run_command(command, on_success=lambda: self.load_project_by_ref(self.project_root / "projects" / name))
+
+    def open_selected_project(self) -> None:
+        project_dir = self.project_combo.currentData()
+        if not project_dir:
+            self.warn("開くプロジェクトを選択してください。")
+            return
+        self.load_project_by_ref(project_dir)
+
+    def open_project_json_dialog(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "project.jsonを選択",
+            str(self.project_root / "projects"),
+            "Project JSON (project.json);;JSON files (*.json);;All files (*.*)",
+        )
+        if selected:
+            self.load_project_by_ref(selected)
+
+    def load_project_by_ref(self, project_ref: str | Path) -> None:
+        try:
+            project, project_dir = load_project(project_ref)
+        except AppError as exc:
+            self.warn(str(exc))
+            self.append_log(f"[ERROR] {exc}")
+            return
+        except Exception as exc:
+            self.warn(f"project.jsonを読み込めませんでした: {exc}")
+            self.append_log(f"[ERROR] project.jsonを読み込めませんでした: {exc}")
+            return
+        self.current_project = project
+        self.current_project_dir = project_dir
+        self.append_log(f"[INFO] プロジェクトを開きました: {project_dir}")
+        self.refresh_project_list()
+        self.refresh_run_controls()
+        self.refresh_state()
+
+    def refresh_run_controls(self) -> None:
+        if self.current_project_dir is None:
+            return
+        runs = list_project_runs(self.current_project_dir)
+        current_tracking = self.tracking_run_name_combo.currentText().strip()
+        current_analysis = self.current_analysis_run_name()
+        current_results = self.current_results_run_name()
+
+        self.tracking_run_name_combo.blockSignals(True)
+        self.tracking_run_name_combo.clear()
+        self.tracking_run_name_combo.addItems(runs)
+        self.tracking_run_name_combo.setCurrentText(current_tracking)
+        self.tracking_run_name_combo.blockSignals(False)
+
+        for combo, current in [(self.analysis_run_combo, current_analysis), (self.results_run_combo, current_results)]:
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("project root", "")
+            for run_name in runs:
+                combo.addItem(run_name, run_name)
+            if current:
+                index = combo.findData(current)
+                combo.setCurrentIndex(index if index >= 0 else 0)
+            else:
+                combo.setCurrentIndex(0)
+            combo.blockSignals(False)
+
+    def current_tracking_run_name(self) -> str | None:
+        text = self.tracking_run_name_combo.currentText().strip()
+        return text or None
+
+    def current_analysis_run_name(self) -> str | None:
+        value = self.analysis_run_combo.currentData()
+        return str(value) if value else None
+
+    def current_results_run_name(self) -> str | None:
+        value = self.results_run_combo.currentData()
+        return str(value) if value else None
+
+    def calibration_point_labels(self) -> list[str]:
+        return [self.calibration_points_list.item(index).text() for index in range(self.calibration_points_list.count())]
+
+    def add_calibration_point_label(self) -> None:
+        label = self.calibration_point_combo.currentText().strip()
+        if label:
+            self.calibration_points_list.addItem(label)
+
+    def undo_calibration_point_label(self) -> None:
+        count = self.calibration_points_list.count()
+        if count > 0:
+            self.calibration_points_list.takeItem(count - 1)
+
+    def clear_calibration_point_labels(self) -> None:
+        self.calibration_points_list.clear()
+
+    def run_tracking(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "run_tracker.py",
+            "--project",
+            str(self.current_project_dir),
+            "--model",
+            self.model_combo.currentText().strip() or "yolov8n.pt",
+            "--device",
+            self.device_combo.currentText(),
+            "--tracker",
+            self.tracker_combo.currentText().strip() or "bytetrack.yaml",
+            "--imgsz",
+            str(self.imgsz_spin.value()),
+            "--conf",
+            f"{self.conf_spin.value():.2f}",
+            "--iou",
+            f"{self.iou_spin.value():.2f}",
+            "--target-team",
+            self.target_team_combo.currentText(),
+            "--min-target-score",
+            f"{self.min_target_score_spin.value():.2f}",
+            "--start-frame",
+            str(self.start_frame_spin.value()),
+        )
+        if self.max_pixel_jump_spin.value() > 0:
+            command.extend(["--max-pixel-jump", str(self.max_pixel_jump_spin.value())])
+        if not self.referee_filter_check.isChecked():
+            command.append("--disable-referee-filter")
+        if not self.team_filter_check.isChecked():
+            command.append("--disable-team-filter")
+        if self.strict_target_lock_check.isChecked():
+            command.append("--strict-target-lock")
+        else:
+            command.append("--no-strict-target-lock")
+        if not self.debug_frames_check.isChecked():
+            command.append("--disable-debug-frames")
+        if self.max_frames_spin.value() > 0:
+            command.extend(["--max-frames", str(self.max_frames_spin.value())])
+        run_name = self.current_tracking_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_calibration(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "calibrate_pitch.py",
+            "--project",
+            str(self.current_project_dir),
+            "--frame",
+            str(self.calibration_frame_spin.value()),
+        )
+        labels = self.calibration_point_labels()
+        if labels:
+            command.extend(["--preset-points", ",".join(labels)])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_analysis(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "analyze_track.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_comparison(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "compare_tracks.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_generate_clips(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "generate_clips.py",
+            "--project",
+            str(self.current_project_dir),
+            "--pre-sec",
+            f"{self.clip_pre_sec_spin.value():.1f}",
+            "--post-sec",
+            f"{self.clip_post_sec_spin.value():.1f}",
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_interpolation(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "interpolate_lost.py",
+            "--project",
+            str(self.current_project_dir),
+            "--max-gap-frames",
+            str(self.interpolation_max_gap_spin.value()),
+            "--smooth-window",
+            str(self.interpolation_smooth_window_spin.value()),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_environment_check(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            self.warn("別の処理が実行中です。完了してから再実行してください。")
+            return
+        self.environment_stdout_buffer = ""
+        self.environment_stderr_buffer = ""
+        self.environment_output.setPlainText("環境診断を実行中です...")
+        command = python_script_command(self.python_executable, "-c", self.environment_check_code())
+        self.set_running(True)
+        self.worker = CommandWorker(command, cwd=self.project_root)
+        self.worker.command_started.connect(self.on_command_started)
+        self.worker.stdout_received.connect(self.on_environment_stdout)
+        self.worker.stderr_received.connect(self.on_environment_stderr)
+        self.worker.command_failed.connect(lambda text: self.append_log("[ERROR] " + text))
+        self.worker.command_finished.connect(self.on_environment_finished)
+        self.worker.start()
+
+    def on_environment_stdout(self, text: str) -> None:
+        self.environment_stdout_buffer += text
+        self.append_log(text.rstrip())
+
+    def on_environment_stderr(self, text: str) -> None:
+        self.environment_stderr_buffer += text
+        self.append_log("[stderr]\n" + text.rstrip())
+
+    def on_environment_finished(self, exit_code: int) -> None:
+        if exit_code == 0:
+            data = self.parse_environment_json(self.environment_stdout_buffer)
+            self.environment_report_text = self.format_environment_report(data)
+            self.environment_output.setPlainText(self.environment_report_text)
+            self.update_environment_panel(data)
+            self.append_log(f"[INFO] 環境診断が完了しました。exit_code={exit_code}")
+        else:
+            report = "環境診断に失敗しました。\n\n"
+            report += self.environment_stdout_buffer
+            if self.environment_stderr_buffer:
+                report += "\n[stderr]\n" + self.environment_stderr_buffer
+            self.environment_report_text = report.strip()
+            self.environment_output.setPlainText(self.environment_report_text)
+            self.append_log(f"[ERROR] 環境診断が失敗しました。exit_code={exit_code}")
+        self.worker = None
+        self.set_running(False)
+
+    def copy_environment_report(self) -> None:
+        text = self.environment_report_text or self.environment_output.toPlainText()
+        if not text.strip():
+            self.warn("コピーできる診断結果がありません。先に環境診断を実行してください。")
+            return
+        QApplication.clipboard().setText(text)
+        self.append_log("[INFO] 診断結果をクリップボードにコピーしました。")
+
+    def save_environment_report(self) -> None:
+        text = self.environment_report_text or self.environment_output.toPlainText()
+        if not text.strip():
+            self.warn("保存できる診断結果がありません。先に環境診断を実行してください。")
+            return
+        log_dir = self.project_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        output_path = log_dir / "environment_check.txt"
+        output_path.write_text(text, encoding="utf-8")
+        self.append_log(f"[INFO] 診断結果を保存しました: {output_path}")
+
+    def parse_environment_json(self, text: str) -> dict:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start < 0 or end < start:
+            self.append_log("[ERROR] 環境診断のJSONを読み取れませんでした。")
+            return {"raw_output": text, "errors": ["診断結果JSONを読み取れませんでした。"]}
+        try:
+            return json.loads(text[start : end + 1])
+        except Exception as exc:
+            self.append_log(f"[ERROR] 環境診断JSONの解析に失敗しました: {exc}")
+            return {"raw_output": text, "errors": [f"診断結果JSONの解析に失敗しました: {exc}"]}
+
+    def update_environment_panel(self, data: dict) -> None:
+        requirements = data.get("requirements", {})
+        requirement_lines = []
+        for name, item in requirements.items():
+            status = "OK" if item.get("installed") else "NG"
+            requirement_lines.append(f"{name}: {status} ({item.get('version', '-')})")
+        self.environment_panel.set_values(
+            {
+                "python": data.get("python"),
+                "python_version": data.get("python_version"),
+                "torch_version": data.get("torch", {}).get("version"),
+                "cuda_available": data.get("torch", {}).get("cuda_available"),
+                "gpu_name": data.get("torch", {}).get("gpu_name"),
+                "ultralytics_version": data.get("ultralytics", {}).get("version"),
+                "opencv_version": data.get("opencv", {}).get("version"),
+                "project_root": data.get("project_root"),
+                "venv_exists": "あり" if data.get("venv_exists") else "なし",
+                "requirements": "\n".join(requirement_lines),
+            }
+        )
+
+    def format_environment_report(self, data: dict) -> str:
+        torch_info = data.get("torch", {})
+        ultralytics_info = data.get("ultralytics", {})
+        opencv_info = data.get("opencv", {})
+        requirements = data.get("requirements", {})
+        lines = [
+            "環境診断結果",
+            "",
+            f"使用Python: {data.get('python', '-')}",
+            f"Python version: {data.get('python_version', '-')}",
+            f"プロジェクトルート: {data.get('project_root', '-')}",
+            f".venv存在確認: {'あり' if data.get('venv_exists') else 'なし'}",
+            "",
+            f"torch version: {torch_info.get('version', '-')}",
+            f"CUDA available: {torch_info.get('cuda_available', '-')}",
+            f"GPU name: {torch_info.get('gpu_name', '-')}",
+            f"ultralytics version: {ultralytics_info.get('version', '-')}",
+            f"opencv version: {opencv_info.get('version', '-')}",
+            "",
+            "requirements主要ライブラリ確認:",
+        ]
+        for name, item in requirements.items():
+            status = "OK" if item.get("installed") else "NG"
+            lines.append(f"- {name}: {status} ({item.get('version', '-')})")
+            if item.get("error"):
+                lines.append(f"  error: {item.get('error')}")
+        errors = data.get("errors") or []
+        if errors:
+            lines.extend(["", "エラー/警告:"])
+            lines.extend(f"- {error}" for error in errors)
+        if data.get("raw_output"):
+            lines.extend(["", "raw output:", str(data.get("raw_output"))])
+        return "\n".join(lines)
+
+    def environment_check_code(self) -> str:
+        return r'''
+import json
+import os
+import sys
+from pathlib import Path
+from importlib import metadata
+
+def package_version(package_name):
+    try:
+        return metadata.version(package_name)
+    except Exception as exc:
+        return None, str(exc)
+
+def requirement_status(package_name, import_name=None):
+    import_name = import_name or package_name
+    item = {"installed": False, "version": "未インストール", "error": ""}
+    try:
+        __import__(import_name)
+        version = metadata.version(package_name)
+        item.update({"installed": True, "version": version})
+    except Exception as exc:
+        item["error"] = str(exc)
+    return item
+
+data = {
+    "python": sys.executable,
+    "python_version": sys.version.replace("\n", " "),
+    "project_root": os.getcwd(),
+    "venv_exists": (Path(os.getcwd()) / ".venv").exists(),
+    "torch": {"version": "未インストール", "cuda_available": False, "gpu_name": "未検出", "error": ""},
+    "ultralytics": {"version": "未インストール", "error": ""},
+    "opencv": {"version": "未インストール", "error": ""},
+    "requirements": {},
+    "errors": [],
+}
+
+try:
+    import torch
+    cuda_available = bool(torch.cuda.is_available())
+    gpu_name = torch.cuda.get_device_name(0) if cuda_available else "未検出"
+    data["torch"] = {
+        "version": getattr(torch, "__version__", "不明"),
+        "cuda_available": cuda_available,
+        "gpu_name": gpu_name,
+        "error": "",
+    }
+except Exception as exc:
+    data["torch"]["error"] = str(exc)
+
+try:
+    import ultralytics
+    data["ultralytics"] = {
+        "version": getattr(ultralytics, "__version__", metadata.version("ultralytics")),
+        "error": "",
+    }
+except Exception as exc:
+    data["ultralytics"]["error"] = str(exc)
+
+try:
+    import cv2
+    data["opencv"] = {"version": getattr(cv2, "__version__", "不明"), "error": ""}
+except Exception as exc:
+    data["opencv"]["error"] = str(exc)
+
+for package_name, import_name in [
+    ("opencv-python", "cv2"),
+    ("numpy", "numpy"),
+    ("pandas", "pandas"),
+    ("matplotlib", "matplotlib"),
+    ("ultralytics", "ultralytics"),
+    ("PySide6", "PySide6"),
+    ("torch", "torch"),
+]:
+    data["requirements"][package_name] = requirement_status(package_name, import_name)
+
+print(json.dumps(data, ensure_ascii=False, indent=2))
+'''
+
+    def run_command(self, command: list[str], on_success: Callable[[], None] | None = None) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            self.warn("別の処理が実行中です。完了してから再実行してください。")
+            return
+        self.set_running(True)
+        self.worker = CommandWorker(command, cwd=self.project_root)
+        self.worker.command_started.connect(self.on_command_started)
+        self.worker.stdout_received.connect(lambda text: self.append_log(text.rstrip()))
+        self.worker.stderr_received.connect(lambda text: self.append_log("[stderr]\n" + text.rstrip()))
+        self.worker.command_failed.connect(lambda text: self.append_log("[ERROR] " + text))
+        self.worker.command_finished.connect(lambda code: self.on_command_finished(code, on_success))
+        self.worker.start()
+
+    def on_command_started(self, display: str) -> None:
+        self.command_history.append(display)
+        self.command_history_box.setPlainText("\n".join(self.command_history))
+        self.append_log("\n> " + display)
+
+    def on_command_finished(self, exit_code: int, on_success: Callable[[], None] | None) -> None:
+        if exit_code == 0:
+            self.append_log(f"[INFO] コマンドが完了しました。exit_code={exit_code}")
+            if on_success is not None:
+                on_success()
+        else:
+            self.append_log(f"[ERROR] コマンドが失敗しました。exit_code={exit_code}")
+        self.worker = None
+        self.set_running(False)
+        self.refresh_state()
+
+    def reload_current_project(self) -> None:
+        if self.current_project_dir is not None:
+            self.load_project_by_ref(self.current_project_dir)
+
+    def reload_results(self) -> None:
+        if self.current_project_dir is not None:
+            self.load_project_by_ref(self.current_project_dir)
+        else:
+            self.refresh_state()
+
+    def set_start_frame_from_preview(self, frame_index: int) -> None:
+        self.start_frame_spin.setValue(int(frame_index))
+        self.append_log(f"[INFO] start-frame を {frame_index} に設定しました。")
+
+    def set_calibration_frame_from_preview(self, frame_index: int) -> None:
+        self.calibration_frame_spin.setValue(int(frame_index))
+        self.append_log(f"[INFO] calibration frame を {frame_index} に設定しました。")
+
+    def require_project(self) -> bool:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return False
+        return True
+
+    def refresh_state(self) -> None:
+        project = self.current_project or {}
+        project_dir = self.current_project_dir
+        tracking_paths = (
+            get_project_paths(project_dir, self.current_tracking_run_name()) if project_dir is not None else None
+        )
+        analysis_paths = (
+            get_project_paths(project_dir, self.current_analysis_run_name()) if project_dir is not None else None
+        )
+        results_paths = (
+            get_project_paths(project_dir, self.current_results_run_name()) if project_dir is not None else None
+        )
+        paths = tracking_paths
+
+        if project:
+            frame_size = f"{project.get('frame_width', '-')} x {project.get('frame_height', '-')}"
+            self.project_overview.set_values(
+                {
+                    "project_name": project.get("project_name"),
+                    "video_path": project.get("video_path"),
+                    "original_video_path": project.get("original_video_path"),
+                    "fps": project.get("fps"),
+                    "frame_size": frame_size,
+                    "total_frames": project.get("total_frames"),
+                    "model": project.get("model"),
+                    "device": project.get("device"),
+                    "tracker": project.get("tracker"),
+                }
+            )
+            self.project_json_view.setPlainText(json.dumps(project, ensure_ascii=False, indent=2))
+            project_name = str(project.get("project_name") or project_dir)
+            self.tracking_project_label.setText(project_name)
+            self.calibration_project_label.setText(project_name)
+            self.analysis_project_label.setText(project_name)
+            self.results_project_label.setText(project_name)
+            if project.get("model"):
+                self.model_combo.setCurrentText(str(project.get("model")))
+            if str(project.get("device")) in ["cpu", "cuda"]:
+                self.device_combo.setCurrentText(str(project.get("device")))
+            if project.get("tracker"):
+                self.tracker_combo.setCurrentText(str(project.get("tracker")))
+            if project.get("imgsz"):
+                self.imgsz_spin.setValue(int(project.get("imgsz")))
+            if project.get("conf") is not None:
+                self.conf_spin.setValue(float(project.get("conf")))
+            if project.get("iou") is not None:
+                self.iou_spin.setValue(float(project.get("iou")))
+            target_team = str(project.get("target_team") or project.get("target_player", {}).get("target_team") or "team_a")
+            if target_team in ["team_a", "team_b"]:
+                self.target_team_combo.setCurrentText(target_team)
+            if project.get("max_pixel_jump") is not None:
+                self.max_pixel_jump_spin.setValue(int(float(project.get("max_pixel_jump") or 0)))
+            if project.get("min_target_score") is not None:
+                self.min_target_score_spin.setValue(float(project.get("min_target_score")))
+            self.referee_filter_check.setChecked(bool(project.get("referee_filter_enabled", True)))
+            self.team_filter_check.setChecked(bool(project.get("team_filter_enabled", True)))
+            self.strict_target_lock_check.setChecked(bool(project.get("strict_target_lock", False)))
+            self.debug_frames_check.setChecked(bool(project.get("debug_frames_enabled", True)))
+            interpolation = project.get("interpolation", {}) if isinstance(project.get("interpolation"), dict) else {}
+            if interpolation.get("max_gap_frames"):
+                self.interpolation_max_gap_spin.setValue(int(interpolation.get("max_gap_frames")))
+            if interpolation.get("smooth_window"):
+                self.interpolation_smooth_window_spin.setValue(int(interpolation.get("smooth_window")))
+            start_frame = project.get("target_player", {}).get("start_frame")
+            if isinstance(start_frame, int):
+                self.start_frame_spin.setValue(start_frame)
+        else:
+            self.project_overview.set_values({})
+            self.project_json_view.clear()
+            self.tracking_project_label.setText("プロジェクト未選択")
+            self.calibration_project_label.setText("プロジェクト未選択")
+            self.analysis_project_label.setText("プロジェクト未選択")
+            self.results_project_label.setText("プロジェクト未選択")
+
+        self.refresh_video_preview(project, project_dir)
+
+        result_exists = tracking_paths["result_video"].exists() if tracking_paths else False
+        tracks_exists = tracking_paths["tracks_raw_csv"].exists() if tracking_paths else False
+        all_tracks_exists = tracking_paths["all_tracks_csv"].exists() if tracking_paths else False
+        interpolated_exists = analysis_paths["tracks_interpolated_csv"].exists() if analysis_paths else False
+        lost_exists = tracking_paths["lost_frames_csv"].exists() if tracking_paths else False
+        target_profile_exists = tracking_paths["target_profile_json"].exists() if tracking_paths else False
+        pitch_exists = tracking_paths["pitch_config_json"].exists() if tracking_paths else False
+        self.pitch_config_status.set_status(pitch_exists, "あり" if pitch_exists else "なし")
+        self.interpolation_status.set_status(interpolated_exists, "あり" if interpolated_exists else "なし")
+        self.clips_status.set_status(
+            analysis_paths["clips_manifest_json"].exists() if analysis_paths else False,
+            "あり" if analysis_paths and analysis_paths["clips_manifest_json"].exists() else "なし",
+        )
+        pitch_config = (
+            self._read_json_safely(tracking_paths["pitch_config_json"], "pitch_config.json", missing_ok=True)
+            if tracking_paths
+            else {}
+        )
+        pitch_project = project.get("pitch", {}) if isinstance(project.get("pitch"), dict) else {}
+        self.calibration_quality_panel.set_values(
+            {
+                "calibration_quality": pitch_config.get("calibration_quality") or pitch_project.get("calibration_quality"),
+                "reprojection_error_mean": pitch_config.get("reprojection_error_mean")
+                or pitch_project.get("reprojection_error_mean"),
+                "reprojection_error_max": pitch_config.get("reprojection_error_max")
+                or pitch_project.get("reprojection_error_max"),
+                "inlier_count": pitch_config.get("inlier_count") or pitch_project.get("inlier_count"),
+                "outlier_count": pitch_config.get("outlier_count") or pitch_project.get("outlier_count"),
+            }
+        )
+        project_runs = project.get("runs", {}) if isinstance(project.get("runs"), dict) else {}
+        selected_run = (
+            project_runs.get(self.current_tracking_run_name(), {})
+            if self.current_tracking_run_name()
+            else {}
+        )
+        tracking = (
+            selected_run.get("tracking", {})
+            if isinstance(selected_run.get("tracking"), dict)
+            else project.get("tracking", {})
+        )
+        target_player = (
+            selected_run.get("target_player", {})
+            if isinstance(selected_run.get("target_player"), dict)
+            else project.get("target_player", {})
+        )
+        self.tracking_status.set_values(
+            {
+                "result_exists": "あり" if result_exists else "なし",
+                "tracks_exists": "あり" if tracks_exists else "なし",
+                "all_tracks_exists": "あり" if all_tracks_exists else "なし",
+                "lost_exists": "あり" if lost_exists else "なし",
+                "target_profile_exists": "あり" if target_profile_exists else "なし",
+                "target_team": project.get("target_team") or target_player.get("target_team"),
+                "tracking_success_rate": tracking.get("tracking_success_rate"),
+                "lost_frame_count": tracking.get("lost_frame_count"),
+            }
+        )
+        self.refresh_summary(analysis_paths)
+        self.refresh_results(results_paths)
+
+    def refresh_video_preview(self, project: dict, project_dir: Path | None) -> None:
+        video_path = None
+        if project and project_dir is not None:
+            try:
+                video_path = resolve_project_path(project_dir, project.get("video_path"))
+            except Exception as exc:
+                self.append_log(f"[ERROR] video_pathを解決できませんでした: {exc}")
+                video_path = None
+        resolved_video_path = video_path.resolve() if video_path is not None else None
+        if resolved_video_path == self.loaded_preview_video_path:
+            return
+        self.loaded_preview_video_path = resolved_video_path
+        self.video_preview.load_video(resolved_video_path)
+
+    def refresh_summary(self, paths: dict[str, Path] | None) -> None:
+        summary = {}
+        if paths and paths["summary_json"].exists():
+            try:
+                summary = json.loads(paths["summary_json"].read_text(encoding="utf-8"))
+            except Exception as exc:
+                self.append_log(f"[ERROR] summary.jsonを読み込めませんでした: {exc}")
+        elif self.current_project:
+            summary = self.current_project.get("summary", {}) or {}
+        self.summary_panel.set_values(summary)
+
+        self.output_images_list.clear()
+        if paths:
+            for image_path in sorted(paths["outputs_dir"].glob("*.png")):
+                self.output_images_list.addItem(str(image_path))
+
+    def refresh_results(self, paths: dict[str, Path] | None) -> None:
+        self.result_files_list.clear()
+        self.runs_list.clear()
+        self.clips_manifest_list.clear()
+        if not paths:
+            self.results_overview.set_values({})
+            for card in self.result_cards.values():
+                card.set_value(None)
+            for card in self.comparison_cards.values():
+                card.set_value(None)
+            for preview in self.result_image_previews.values():
+                preview.set_image(None)
+            return
+        if self.current_project_dir is not None:
+            runs = list_project_runs(self.current_project_dir)
+            project_runs = self.current_project.get("runs", {}) if isinstance(self.current_project, dict) else {}
+            for run_name in runs:
+                run_info = project_runs.get(run_name, {}) if isinstance(project_runs, dict) else {}
+                tracking = run_info.get("tracking", {}) if isinstance(run_info, dict) else {}
+                success = tracking.get("tracking_success_rate")
+                label = f"{run_name}"
+                if success is not None:
+                    label += f" | success={float(success):.3f}"
+                self.runs_list.addItem(label)
+            if not runs:
+                self.runs_list.addItem("runsはまだありません。")
+        project_json = self._read_json_safely(paths["project_json"], "project.json", missing_ok=False)
+        if not project_json and self.current_project:
+            project_json = self.current_project
+        summary_json = self._read_json_safely(paths["summary_json"], "summary.json", missing_ok=True)
+        if not summary_json and self.current_project:
+            summary_json = self.current_project.get("summary", {}) or {}
+        track_log_json = self._read_json_safely(paths["track_log_json"], "track_log.json", missing_ok=True)
+        comparison_json = self._read_json_safely(
+            paths["track_comparison_report_json"],
+            "track_comparison_report.json",
+            missing_ok=True,
+        )
+        clips_manifest_json = self._read_json_safely(
+            paths["clips_manifest_json"],
+            "clips_manifest.json",
+            missing_ok=True,
+        )
+        tracking_json = project_json.get("tracking", {}) if isinstance(project_json.get("tracking"), dict) else {}
+
+        card_values = {
+            "tracking_success_rate": self._pick_value(
+                "tracking_success_rate",
+                summary_json,
+                track_log_json,
+                tracking_json,
+            ),
+            "total_distance_m": summary_json.get("total_distance_m"),
+            "max_speed_km_h": summary_json.get("max_speed_km_h"),
+            "average_speed_km_h": summary_json.get("average_speed_km_h"),
+            "lost_frame_count": self._pick_value("lost_frame_count", summary_json, track_log_json, tracking_json),
+            "total_processed_frames": self._pick_value(
+                "total_processed_frames",
+                track_log_json,
+                tracking_json,
+                fallback_key="processed_frames",
+            ),
+        }
+        for key, card in self.result_cards.items():
+            card.set_value(card_values.get(key))
+
+        raw_comparison = comparison_json.get("tracks", {}).get("raw", {}) if comparison_json else {}
+        interpolated_comparison = comparison_json.get("tracks", {}).get("interpolated", {}) if comparison_json else {}
+        improvements = comparison_json.get("improvements", {}) if comparison_json else {}
+        comparison_values = {
+            "raw_total_frames": raw_comparison.get("total_frames"),
+            "raw_lost_frame_count": raw_comparison.get("lost_frame_count"),
+            "interpolated_lost_frame_count": interpolated_comparison.get("lost_frame_count"),
+            "lost_reduction_interpolated": improvements.get("lost_reduction_interpolated"),
+            "interpolated_frame_count": interpolated_comparison.get("interpolated_frame_count"),
+            "raw_success_rate": raw_comparison.get("tracking_success_rate"),
+            "interpolated_success_rate": interpolated_comparison.get("tracking_success_rate"),
+            "raw_total_distance_m": raw_comparison.get("total_distance_m"),
+            "interpolated_total_distance_m": interpolated_comparison.get("total_distance_m"),
+            "interpolated_max_speed_km_h": interpolated_comparison.get("max_speed_km_h"),
+            "interpolated_average_speed_km_h": interpolated_comparison.get("average_speed_km_h"),
+            "interpolated_speed_outlier_count": interpolated_comparison.get("speed_outlier_count"),
+            "interpolated_max_jump_distance": self._format_comparison_jump(interpolated_comparison),
+        }
+        for key, card in self.comparison_cards.items():
+            card.set_value(comparison_values.get(key))
+
+        self.results_overview.set_values(
+            {
+                "project_name": project_json.get("project_name"),
+                "model": project_json.get("model"),
+                "device": project_json.get("device"),
+                "fps": project_json.get("fps"),
+                "total_frames": project_json.get("total_frames"),
+                "result_video": "あり" if paths["result_video"].exists() else "未生成",
+                "summary_json": "あり" if paths["summary_json"].exists() else "未生成",
+                "track_log_json": "あり" if paths["track_log_json"].exists() else "未生成",
+                "track_comparison_report_json": "あり"
+                if paths["track_comparison_report_json"].exists()
+                else "未生成",
+                "clips_manifest_json": "あり" if paths["clips_manifest_json"].exists() else "未生成",
+                "pitch_calibration_overlay_png": "あり"
+                if paths["pitch_calibration_overlay_png"].exists()
+                else "未生成",
+                "pitch_warp_preview_png": "あり" if paths["pitch_warp_preview_png"].exists() else "未生成",
+            }
+        )
+
+        for key, preview in self.result_image_previews.items():
+            preview.set_image(paths[key])
+
+        file_keys = [
+            "tracks_raw_csv",
+            "all_tracks_csv",
+            "tracks_interpolated_csv",
+            "tracks_corrected_csv",
+            "lost_frames_csv",
+            "interpolation_log_json",
+            "track_log_json",
+            "track_comparison_report_json",
+            "clips_manifest_json",
+            "target_profile_json",
+            "pitch_config_json",
+            "pitch_calibration_overlay_png",
+            "pitch_warp_preview_png",
+            "result_video",
+            "clips_dir",
+            "trajectory_png",
+            "interpolated_trajectory_png",
+            "track_comparison_png",
+            "track_analyzed_csv",
+            "pitch_trajectory_png",
+            "heatmap_png",
+            "speed_graph_png",
+            "summary_json",
+        ]
+        for key in file_keys:
+            path = paths[key]
+            mark = "OK" if path.exists() else "--"
+            self.result_files_list.addItem(f"[{mark}] {key}: {path}")
+
+        for clip in clips_manifest_json.get("clips", []) if isinstance(clips_manifest_json, dict) else []:
+            value = clip.get("value")
+            unit = clip.get("value_unit") or ""
+            value_text = f"{value} {unit}".strip()
+            start_text = self._format_seconds_value(clip.get("start_time_sec"))
+            end_text = self._format_seconds_value(clip.get("end_time_sec"))
+            self.clips_manifest_list.addItem(
+                f"{clip.get('event_type', '-')}: "
+                f"{start_text} - {end_text} | "
+                f"frame {clip.get('source_frame', '-')} | {value_text} | {clip.get('output_path', '-')}"
+            )
+        if paths["clips_manifest_json"].exists() and self.clips_manifest_list.count() == 0:
+            self.clips_manifest_list.addItem("clips_manifest.json にクリップがありません。")
+
+    def _read_json_safely(self, path: Path, label: str, missing_ok: bool) -> dict:
+        if not path.exists():
+            if not missing_ok:
+                self.append_log(f"[ERROR] {label} が見つかりません: {path}")
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self.append_log(f"[ERROR] {label} を読み込めませんでした: {exc}")
+            return {}
+
+    def _pick_value(self, key: str, *sources: dict, fallback_key: str | None = None):
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            if source.get(key) is not None:
+                return source.get(key)
+            if fallback_key and source.get(fallback_key) is not None:
+                return source.get(fallback_key)
+        return None
+
+    def _format_comparison_jump(self, summary: dict) -> str | None:
+        value = summary.get("max_jump_distance") if isinstance(summary, dict) else None
+        if value is None:
+            return None
+        unit = summary.get("max_jump_unit") or ""
+        try:
+            return f"{float(value):.2f} {unit}".strip()
+        except (TypeError, ValueError):
+            return f"{value} {unit}".strip()
+
+    def _format_seconds_value(self, value) -> str:
+        try:
+            return f"{float(value):.2f}s"
+        except (TypeError, ValueError):
+            return "-s"
+
+    def open_project_folder(self) -> None:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return
+        self._open_path(self.current_project_dir)
+
+    def open_outputs_folder(self) -> None:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return
+        self._open_path(get_project_paths(self.current_project_dir, self.current_results_run_name())["outputs_dir"])
+
+    def open_cache_folder(self) -> None:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return
+        self._open_path(get_project_paths(self.current_project_dir, self.current_results_run_name())["cache_dir"])
+
+    def open_clips_folder(self) -> None:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return
+        clips_dir = get_project_paths(self.current_project_dir, self.current_results_run_name())["clips_dir"]
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        self._open_path(clips_dir)
+
+    def open_run_folder(self) -> None:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return
+        run_name = self.current_results_run_name()
+        if not run_name:
+            self.warn("Results画面でrunを選択してください。")
+            return
+        run_dir = get_project_paths(self.current_project_dir, run_name)["run_dir"]
+        if run_dir is None or not run_dir.exists():
+            self.warn(f"runフォルダが見つかりません: {run_name}")
+            return
+        self._open_path(run_dir)
+
+    def open_result_video(self) -> None:
+        if self.current_project_dir is None:
+            self.warn("先にプロジェクトを作成または開いてください。")
+            return
+        result_path = get_project_paths(self.current_project_dir, self.current_results_run_name())["result_video"]
+        if not result_path.exists():
+            self.warn("result.mp4 はまだ生成されていません。")
+            return
+        self._open_path(result_path)
+
+    def _open_path(self, path: Path) -> None:
+        if not path.exists():
+            self.warn(f"パスが見つかりません: {path}")
+            return
+        try:
+            os.startfile(str(path))
+        except Exception as exc:
+            self.append_log(f"[ERROR] パスを開けませんでした: {exc}")
+            self.warn(f"パスを開けませんでした: {exc}")
+
+    def set_running(self, running: bool) -> None:
+        for button in [
+            self.create_project_button,
+            self.open_project_button,
+            self.open_project_json_button,
+            self.run_tracking_button,
+            self.run_calibration_button,
+            self.add_calibration_point_button,
+            self.undo_calibration_point_button,
+            self.clear_calibration_points_button,
+            self.run_interpolation_button,
+            self.run_comparison_button,
+            self.run_clips_button,
+            self.run_analysis_button,
+            self.environment_run_button,
+        ]:
+            button.setEnabled(not running)
+
+    def append_log(self, text: str) -> None:
+        if not text:
+            return
+        self.log_console.appendPlainText(text)
+        cursor = self.log_console.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.log_console.setTextCursor(cursor)
+
+    def warn(self, message: str) -> None:
+        QMessageBox.warning(self, "確認してください", message)
+
+    def _apply_dark_theme(self) -> None:
+        self.setStyleSheet(
+            """
+            QMainWindow, QWidget {
+                background: #15191f;
+                color: #e6edf3;
+                font-size: 13px;
+            }
+            QListWidget {
+                background: #101419;
+                border: 1px solid #2d3642;
+                padding: 8px;
+            }
+            QListWidget::item {
+                padding: 10px;
+                border-radius: 4px;
+            }
+            QListWidget::item:selected {
+                background: #2f6feb;
+                color: white;
+            }
+            QGroupBox {
+                border: 1px solid #303946;
+                border-radius: 6px;
+                margin-top: 14px;
+                padding: 12px;
+                font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
+                background: #0f1318;
+                color: #e6edf3;
+                border: 1px solid #303946;
+                border-radius: 4px;
+                padding: 6px;
+                selection-background-color: #2f6feb;
+            }
+            QPushButton {
+                background: #238636;
+                color: white;
+                border: 0;
+                border-radius: 4px;
+                padding: 8px 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background: #2ea043;
+            }
+            QPushButton:disabled {
+                background: #30363d;
+                color: #8b949e;
+            }
+            QCheckBox {
+                spacing: 8px;
+            }
+            QLabel#statusLabel[state="ok"] {
+                color: #3fb950;
+                font-weight: 700;
+            }
+            QLabel#statusLabel[state="bad"] {
+                color: #f85149;
+                font-weight: 700;
+            }
+            QLabel#statusLabel[state="neutral"] {
+                color: #d29922;
+                font-weight: 700;
+            }
+            QFrame#summaryCard {
+                background: #0f1318;
+                border: 1px solid #303946;
+                border-radius: 6px;
+                padding: 10px;
+            }
+            QLabel#summaryCardTitle {
+                color: #8b949e;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QLabel#summaryCardValue {
+                color: #f0f6fc;
+                font-size: 22px;
+                font-weight: 700;
+            }
+            QLabel#imagePreview {
+                background: #0f1318;
+                border: 1px solid #303946;
+                border-radius: 4px;
+                color: #8b949e;
+            }
+            QLabel#videoPreview {
+                background: #0f1318;
+                border: 1px solid #303946;
+                border-radius: 4px;
+                color: #8b949e;
+                font-size: 16px;
+            }
+            """
+        )

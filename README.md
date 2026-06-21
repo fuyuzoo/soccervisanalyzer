@@ -32,6 +32,104 @@ GPU確認:
 python -c "import torch; print(torch.cuda.is_available())"
 ```
 
+## GUIアプリの起動
+
+PySide6を使ったWindows向けGUI MVPを追加しています。現時点では既存CLIを内部でsubprocess実行する操作盤です。プロジェクト作成、トラッキング、キャリブレーション、分析、結果確認を1つの画面から実行できます。
+
+```powershell
+cd C:\Temp\soccervisanalyzer\soccer_player_tracker
+.\.venv\Scripts\activate
+python app.py
+```
+
+GUIからCLIを実行する場合、プロジェクトルートの `.venv\Scripts\python.exe` を最優先で使用します。`.venv` がない場合は、`app.py` を起動したPythonを使います。GUI下部のログコンソールには `使用Python: ...` が表示されるため、グローバルPythonを誤って使っていないか確認できます。
+
+GUIの主な構成:
+
+- 左側: `Project`, `Environment`, `Tracking`, `Calibration`, `Analysis`, `Results`
+- 右側: 選択中ステップの操作画面
+- 下部: 実行コマンド、stdout、stderr、エラーを表示するログコンソール
+
+GUI MVPでできること:
+
+- 新規プロジェクト作成と既存 `project.json` の読み込み
+- プロジェクト動画の静止フレームプレビュー
+- スライダーで開始フレーム候補を確認し、`start-frame` と `calibration frame` に反映
+- 環境診断画面でPython、torch、CUDA、GPU、主要ライブラリを確認
+- tracker、imgsz、conf、iou、referee filter、team filter、strict target lock、debug frame保存の設定
+- Tracking画面でrun nameを指定し、設定ごとの結果を `runs/` 配下へ保存
+- Analysis画面とResults画面でrunを選択して、補間・分析・比較・クリップ生成・結果確認
+- `run_tracker.py --project ...` の実行
+- `calibrate_pitch.py --project ...` の実行
+- Lost補間の実行
+- 補間前後の比較レポート生成
+- `analyze_track.py --project ...` の実行
+- 最高速度、急加速、lost、補間、異常速度シーンのクリップ生成
+- `summary.json` / `track_comparison_report.json` の主要値とoutputs内画像の確認
+
+Tracking画面の動画プレビューでは、現在開いているプロジェクトの `video_path` を読み込み、スライダーで任意フレームへ移動できます。現在フレーム番号と時刻秒を確認しながら、「このフレームをstart-frameに設定」または「現在フレームをcalibration frameに設定」を押すと、それぞれTracking画面とCalibration画面の入力欄へ反映されます。動画が存在しない場合は「動画未選択/未検出」と表示されます。
+
+Environment画面では、GUIが実際に使用するPythonで環境診断を実行します。以下を日本語UIで確認できます。
+
+- 使用Python
+- torch version
+- CUDA available
+- GPU name
+- ultralytics version
+- opencv version
+- プロジェクトルート
+- `.venv` 存在確認
+- requirements主要ライブラリ確認
+
+診断結果はコピーでき、`logs/environment_check.txt` にUTF-8で保存できます。エラーや未インストールのライブラリがあってもGUIは落ちず、診断結果とログに内容を表示します。
+
+Results画面では、`project.json` / `summary.json` / `track_log.json` / `track_comparison_report.json` を読み込み、以下をカード形式で確認できます。
+
+- `tracking_success_rate`
+- `total_distance_m`
+- `max_speed_km_h`
+- `average_speed_km_h`
+- `lost_frame_count`
+- `total_processed_frames`
+- raw/interpolatedのlost数、補間フレーム数、lost削減数
+
+また、`pitch_calibration_overlay.png`, `pitch_warp_preview.png`, `track_comparison.png`, `pitch_trajectory.png`, `interpolated_trajectory.png`, `heatmap.png`, `speed_graph.png`, `trajectory.png` を画面内でプレビューできます。未生成の画像は「未生成」と表示されます。`clips_manifest.json` のクリップ一覧とruns一覧も表示し、`project folder`, `outputs folder`, `cache folder`, `clips folder`, `run folder` をOS標準のエクスプローラーで開くボタンと、`result.mp4` を標準プレイヤーで開くボタンもあります。
+
+GUIはまだMVPです。OpenCVのROI選択やキャリブレーション用クリック画面は、従来どおり別ウィンドウとして開きます。将来的にはsubprocess呼び出しから内部API呼び出しへ移行し、手動修正UIやGUI内でのROI/キャリブレーション点指定へ拡張する想定です。
+
+## Windowsの文字化け対策
+
+GUIとCLIは日本語ログをUTF-8として扱う前提です。`app.py` 起動時とGUIのsubprocess実行時に、以下の環境変数を設定します。
+
+```text
+PYTHONIOENCODING=utf-8
+PYTHONUTF8=1
+```
+
+GUI側のsubprocessは `encoding="utf-8"`、`errors="replace"` でstdout/stderrを読み込みます。ログコンソールの起動時には `UTF-8確認: 日本語ログテスト` を表示するので、文字化けがないかすぐ確認できます。
+
+PowerShell側で文字化けが残る場合は、必要に応じて以下を実行してから起動してください。
+
+```powershell
+$env:PYTHONIOENCODING="utf-8"
+$env:PYTHONUTF8="1"
+python app.py
+```
+
+## アーキテクチャ概要
+
+Adobe Premiere / After Effects のようなプロジェクト中心アプリへ育てるため、CLI互換を保ったまま層を分け始めています。
+
+```text
+src/
+  core/       # 動画I/O、検出、追跡、選手識別、役割分類、キャリブレーション、分析、可視化の将来配置先
+  project/    # project.json、cache/output/debugパス、schemaの将来配置先
+  gui/        # PySide6 UI専用
+  cli/        # CLI入口やsubprocessコマンド組み立ての薄い補助
+```
+
+現在は安全な移行段階のため、既存の `src/video_io.py`, `src/player_detector.py`, `src/player_tracker.py`, `src/pitch_calibration.py`, `src/analytics.py`, `src/visualization.py`, `src/project_io.py` は互換用に残しています。新しい `src/core/*` と `src/project/project_io.py` は、既存実装を参照する薄いラッパーです。今後、CLIスクリプトを薄い入口に保ちながら、実処理を `src/core/` と `src/project/` へ段階的に移します。
+
 ## 解析の流れ
 
 プロジェクト方式:
@@ -39,7 +137,8 @@ python -c "import torch; print(torch.cuda.is_available())"
 1. `create_project.py` で `projects/<name>/project.json` を作る
 2. `run_tracker.py --project <name>` で対象選手を選択して追跡する
 3. `calibrate_pitch.py --project <name>` でコート基準点をクリックする
-4. `analyze_track.py --project <name>` で距離、速度、軌跡、ヒートマップを出力する
+4. 必要に応じて `interpolate_lost.py --project <name>` で短いlost区間を補間する
+5. `analyze_track.py --project <name>` で距離、速度、軌跡、ヒートマップを出力する
 
 従来の単体ファイル方式:
 
@@ -81,7 +180,10 @@ projects/match_001/
 ```powershell
 python run_tracker.py --project match_001
 python calibrate_pitch.py --project match_001 --frame 0
+python interpolate_lost.py --project match_001
+python compare_tracks.py --project match_001
 python analyze_track.py --project match_001
+python generate_clips.py --project match_001 --pre-sec 3 --post-sec 3
 ```
 
 `run_tracker.py --project` は `project.json` から動画パス、モデル、デバイス、出力先を読みます。`--model yolov8s.pt` や `--device cpu` を付けると、その実行だけ上書きできます。
@@ -89,17 +191,59 @@ python analyze_track.py --project match_001
 プロジェクト方式の主な保存先:
 
 - `projects/match_001/cache/tracks_raw.csv`
+- `projects/match_001/cache/all_tracks.csv`: YOLO tracking結果の全人物候補
 - `projects/match_001/cache/tracks_corrected.csv`: 手動修正用。存在する場合、分析時に優先されます
 - `projects/match_001/cache/lost_frames.csv`
 - `projects/match_001/cache/track_log.json`
+- `projects/match_001/cache/target_profile.json`: 初期ROIから作る対象選手プロファイル
 - `projects/match_001/cache/pitch_config.json`
 - `projects/match_001/outputs/result.mp4`
+- `projects/match_001/outputs/pitch_calibration_overlay.png`
+- `projects/match_001/outputs/pitch_warp_preview.png`
 - `projects/match_001/outputs/track_analyzed.csv`
 - `projects/match_001/outputs/pitch_trajectory.png`
 - `projects/match_001/outputs/heatmap.png`
 - `projects/match_001/outputs/speed_graph.png`
+- `projects/match_001/outputs/track_comparison.png`
+- `projects/match_001/outputs/track_comparison_report.json`
 - `projects/match_001/outputs/summary.json`
+- `projects/match_001/outputs/clips/`
 - `projects/match_001/debug/frames/`: 対象選択フレームとlost時の確認画像
+- `projects/match_001/runs/<run-name>/`: 設定比較用のrun別結果
+
+### Run管理
+
+同じ試合でtracker、model、imgsz、conf、strict lock、補間、キャリブレーション設定を比較したい場合は、上書き防止のため `--run-name` を使います。指定しない場合は従来通り `projects/<name>/cache/`, `outputs/`, `debug/` に保存します。
+
+```powershell
+python run_tracker.py --project match_001 --run-name botsort_strict --tracker botsort.yaml --imgsz 1280 --strict-target-lock
+python calibrate_pitch.py --project match_001 --run-name botsort_strict --frame 0
+python interpolate_lost.py --project match_001 --run-name botsort_strict --max-gap-frames 15
+python analyze_track.py --project match_001 --run-name botsort_strict
+python compare_tracks.py --project match_001 --run-name botsort_strict
+python generate_clips.py --project match_001 --run-name botsort_strict
+```
+
+作成される構成:
+
+```text
+projects/match_001/runs/botsort_strict/
+  cache/
+  outputs/
+  debug/
+  run_config.json
+```
+
+`run_config.json` には、tracker、model、imgsz、conf、iou、strict_target_lock、min_target_score、max_pixel_jump、referee_filter、team_filter、使用したpitch_config、created_atを保存します。
+
+設定比較の流れ:
+
+1. 基準runを作る: `--run-name baseline`
+2. 条件を変えたrunを作る: `--run-name botsort_strict` など
+3. 各runでLost補間、分析、比較レポート、クリップ生成を実行
+4. GUIのResults画面でrunを切り替えて、summary、比較画像、クリップを確認
+
+run指定時の後続処理は、そのrun配下の `tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_raw.csv` を優先します。見つからない場合はproject直下のファイルをfallbackとして使います。
 
 ### 1. 選手追跡
 
@@ -137,7 +281,70 @@ python run_tracker.py --video data/input/match.mp4 --model yolov8s.pt
 
 `yolov8n.pt` は軽量で最初の確認向き、`yolov8s.pt` は少し重い代わりに検出が安定しやすいです。
 
-### 2. ピッチキャリブレーション
+精度改善設定の例:
+
+```powershell
+python run_tracker.py --project match_001 --tracker botsort.yaml --imgsz 1280 --conf 0.25 --iou 0.7
+```
+
+- `--tracker`: `bytetrack.yaml` または `botsort.yaml` を指定できます。ByteTrackでIDが飛ぶ場合はBoT-SORTを試してください。
+- `--imgsz`: YOLO推論画像サイズです。低画質/遠景で選手が小さい場合は `1280` 以上を試してください。大きくすると遅くなります。
+- `--conf`: 検出信頼度しきい値です。検出漏れが多い場合は `0.15` などへ下げて試します。
+- `--iou`: NMSのIoUしきい値です。選手が密集して検出が潰れる場合の調整に使います。
+- `--disable-referee-filter`: レフリー除外フィルタを無効にします。黒や蛍光色ユニフォームの選手を誤って除外する場合に使います。
+
+初期ROIで選んだ対象選手から `target_profile.json` を作成し、上半身/下半身のHSVヒストグラム、代表色、bboxサイズを保存します。以後はtrack_idだけでなく、色類似度、前フレーム位置、bboxサイズ、レフリー判定を合成した `target_score` で対象候補を選びます。緑ユニフォームは芝と混ざりやすいため、完全自動で安定しない場合はCSV手動補正や次フェーズのReIDが必要です。
+
+別人へ急に飛ぶ場合の安全設定:
+
+```powershell
+python run_tracker.py --project match_001 --strict-target-lock --min-target-score 0.55 --max-pixel-jump 80
+```
+
+- `--strict-target-lock`: 前フレーム対象位置から遠すぎる候補を絶対に対象にしません。
+- `--min-target-score`: 対象採用の最低スコアです。別人に飛ぶ場合は `0.55` などへ上げます。
+- `--max-pixel-jump`: 1フレームで許す最大移動量です。別人へ飛ぶ場合は下げます。未指定時は画面幅の約5%です。
+- `--max-meter-jump`: `pitch_config.json` がある場合に使うメートル単位の最大移動量です。未指定時は2.0mです。
+- `--disable-team-filter`: 対象チーム以外を除外するフィルタを無効にします。チーム分類が不安定な時だけ使います。
+
+追跡が途切れても、別人を追い続けるより `lost_flag=true` の方が安全です。`lost_frames.csv` と `debug/frames` を見ながら、後からCSV修正または開始フレーム変更で補正してください。
+
+### 2. Lost補間
+
+別人に飛ばすより、いったん `lost_flag=true` にして後処理で補間する方が安全です。`interpolate_lost.py` は `tracks_raw.csv` を変更せず、前後フレームと `all_tracks.csv` を使って `tracks_interpolated.csv` を作ります。
+
+```powershell
+python interpolate_lost.py --project projects/match_001
+```
+
+短いlost区間は前後のTARGET位置から線形補間します。lost区間中に `all_tracks.csv` の候補がある場合は、予測位置への近さ、`target_team` 一致、refereeではないこと、bboxサイズ、`color_similarity` / `target_score` を使って候補を採用します。信頼できない候補は採用せず、線形補間bboxを使います。
+
+```powershell
+python interpolate_lost.py --project projects/match_001 --max-gap-frames 15 --smooth-window 5
+```
+
+- `--max-gap-frames`: 補間する最大lost長です。25fpsでは15 frame前後から試します。
+- `--smooth-window`: 補間後の `foot_x`, `foot_y` に使う簡易平滑化窓です。
+- 長いlost区間は推定の信頼度が低いため、自動補間せず手動確認を推奨します。
+
+`analyze_track.py --project` の入力優先順位は `tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_raw.csv` です。手動補正ファイルがある場合は常に最優先です。
+
+### 3. 補間前後の比較レポート
+
+`compare_tracks.py` は `tracks_raw.csv` と、存在すれば `tracks_interpolated.csv` / `tracks_corrected.csv` を比較し、Lost補間や手動補正でどれだけ改善したかを確認するレポートを作ります。
+
+```powershell
+python compare_tracks.py --project projects/match_001
+```
+
+出力:
+
+- `projects/match_001/outputs/track_comparison.png`: raw / interpolated / correctedの軌跡、lost区間、補間点、速度グラフ比較
+- `projects/match_001/outputs/track_comparison_report.json`: lost数、tracking_success_rate、総距離、最高速度、平均速度、補間フレーム数、異常速度フレーム数、最大ジャンプ距離
+
+`pitch_config.json` がある場合はメートル座標で距離・速度を比較します。ない場合は画像座標で軌跡比較を行い、距離・速度系のメートル指標は未計算になります。
+
+### 4. ピッチキャリブレーション
 
 プロジェクト方式:
 
@@ -151,12 +358,34 @@ python calibrate_pitch.py --project match_001 --frame 0
 python calibrate_pitch.py --video data/input/match.mp4 --frame 0
 ```
 
-デフォルトではフルコートを `105m x 68m` として、以下の順に4点をクリックします。
+デフォルトではフルコートを `105m x 68m` として、以下の順に4点をクリックします。4点方式は簡易版です。
 
 1. ピッチ左上
 2. ピッチ右上
 3. ピッチ右下
 4. ピッチ左下
+
+精度を上げる場合は、点名プリセットを使って8点以上をクリックしてください。点が多い場合は `cv2.findHomography(..., RANSAC)` を使い、クリック誤差や外れ点に少し強くなります。
+
+```powershell
+python calibrate_pitch.py --project match_001 --frame 0 --preset-points "top_left_corner,top_right_corner,bottom_right_corner,bottom_left_corner,center_spot,halfway_top_touchline,halfway_bottom_touchline,left_penalty_area_top_right,left_penalty_area_bottom_right,right_penalty_area_top_left,right_penalty_area_bottom_left"
+```
+
+利用可能な点名を確認する場合:
+
+```powershell
+python calibrate_pitch.py --list-points
+```
+
+おすすめのクリック点:
+
+- ゴールポスト
+- ペナルティエリア角
+- ゴールエリア角
+- センターラインとタッチラインの交点
+- センタースポット
+
+斜め撮影では、クリック点を画面全体に広く散らしてください。片側のゴール付近だけに点が集まると、反対側の座標変換が不安定になります。
 
 少年用コートなどでサイズを変える場合:
 
@@ -170,7 +399,15 @@ python calibrate_pitch.py --video data/input/match.mp4 --pitch-width-m 80 --pitc
 python calibrate_pitch.py --video data/input/match.mp4 --world-points "0,0;105,0;105,68;0,68;52.5,34"
 ```
 
-### 3. 分析と可視化
+キャリブレーション後は以下を確認してください。
+
+- `outputs/pitch_calibration_overlay.png`: 元映像上のクリック点、再投影点、誤差線
+- `outputs/pitch_warp_preview.png`: 上から見た2Dピッチへのワープ結果
+- `pitch_config.json` の `calibration_quality`, `reprojection_error_mean`, `reprojection_error_max`
+
+`pitch_warp_preview.png` でラインが大きく曲がる、ゴールやペナルティエリアの位置が明らかにずれる場合は、点の順序やクリック位置を見直してください。歪みが強い広角レンズでは、単一ホモグラフィだけでは補正に限界があります。
+
+### 5. 分析と可視化
 
 プロジェクト方式:
 
@@ -178,7 +415,7 @@ python calibrate_pitch.py --video data/input/match.mp4 --world-points "0,0;105,0
 python analyze_track.py --project match_001
 ```
 
-`projects/match_001/cache/tracks_corrected.csv` が存在する場合は、それを優先して分析します。存在しない場合は `tracks_raw.csv` を使います。
+`projects/match_001/cache/tracks_corrected.csv` が存在する場合は、それを最優先して分析します。存在しない場合は `tracks_interpolated.csv`、最後に `tracks_raw.csv` を使います。
 
 従来の単体ファイル方式:
 
@@ -188,6 +425,32 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 
 `track.csv` を手で修正した後も、同じコマンドで再分析できます。
 
+### 6. 自動クリップ生成
+
+`generate_clips.py` は `project.json` の `video_path` を元動画として使い、追跡CSVから重要シーンを短いmp4として切り出します。入力CSVは `tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_raw.csv` の順で自動選択します。
+
+```powershell
+python generate_clips.py --project projects/match_001
+```
+
+前後に含める秒数を変える場合:
+
+```powershell
+python generate_clips.py --project projects/match_001 --pre-sec 3 --post-sec 3
+```
+
+生成するイベント:
+
+- `max_speed`: 最高速度シーン
+- `acceleration`: 急加速シーン
+- `lost_events`: `lost_flag=true` の連続区間
+- `interpolated_events`: `interpolated_flag=true` の連続区間
+- `speed_outliers`: `speed_outlier_flag=true` または `speed_km_h >= 40` の連続区間
+
+`track_analyzed.csv` がある場合は、速度・異常速度の列を補助的に使います。最高速度、急加速、異常速度クリップを確認したい場合は、先に `analyze_track.py --project ...` を実行しておくのがおすすめです。
+
+クリップ名にはイベント種別、source frame、速度やlost長が入ります。例: `max_speed_frame_1234_28.4kmh.mp4`, `lost_frame_3100_len_12.mp4`。クリップ映像には event type、frame、time、value、project name、可能な場合は対象選手bboxをoverlay表示します。
+
 ## 出力ファイル
 
 プロジェクト方式では、同じ種類のファイルが `projects/<name>/cache/` と `projects/<name>/outputs/` に保存され、主要パスとsummaryは `project.json` に反映されます。
@@ -196,13 +459,34 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 
 - `data/output/result.mp4`: 対象選手の枠、track_id、フレーム番号、lost警告、軌跡ライン付き動画
 - `data/output/track.csv`: フレームごとの追跡結果
+- `data/output/all_tracks.csv`: 全人物候補のtrack_id、bbox、足元、role/team、target_score、gate状態
 - `data/output/lost_frames.csv`: `lost_flag=true` のフレーム一覧
 - `data/output/track_log.json`: fps、処理フレーム数、lost数、tracking_success_rateなどのログ
+- `data/output/target_profile.json`: 対象選手プロファイル
 - `data/output/trajectory.png`: 映像座標上の移動軌跡
+
+`interpolate_lost.py`:
+
+- `projects/<name>/cache/tracks_interpolated.csv`: lost補間後の追跡CSV
+- `projects/<name>/cache/interpolation_log.json`: lost区間ごとの補間方法、confidence、前後フレーム
+- `projects/<name>/outputs/interpolated_trajectory.png`: 元の追跡点と補間点を区別した軌跡画像
+- `projects/<name>/debug/interpolation/`: lost区間ごとの確認画像
+
+`compare_tracks.py`:
+
+- `projects/<name>/outputs/track_comparison.png`: raw / interpolated / correctedの比較画像
+- `projects/<name>/outputs/track_comparison_report.json`: 補間前後のlost数、成功率、距離、速度、最大ジャンプ距離などの比較レポート
+
+`generate_clips.py`:
+
+- `projects/<name>/outputs/clips/*.mp4`: イベント前後を含む確認用クリップ。event情報と対象bboxをoverlay表示
+- `projects/<name>/outputs/clips/clips_manifest.json`: クリップ名、イベント種別、開始/終了フレーム、時刻、source_frame、value、出力パス、source_track_file、fps、frame_width、frame_height、pre_sec、post_sec、created_at、has_overlay
 
 `calibrate_pitch.py`:
 
-- `config/pitch_config.json`: 画像座標、実座標、ホモグラフィ行列、ピッチサイズ
+- `config/pitch_config.json`: 画像座標、実座標、点名、ホモグラフィ行列、ピッチサイズ、再投影誤差、quality、RANSAC inlier/outlier数
+- `projects/<name>/outputs/pitch_calibration_overlay.png`: クリック点、点名、再投影点、誤差線
+- `projects/<name>/outputs/pitch_warp_preview.png`: 上から見た2Dピッチへのワープ確認画像
 
 `analyze_track.py`:
 
@@ -226,6 +510,21 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 - `confidence`
 - `lost_flag`
 - `frame_width`, `frame_height`, `fps`
+- `role_label`, `role_score`
+- `team_label`, `team_score`
+- `color_similarity`, `position_similarity`, `size_similarity`, `target_score`
+- `direction_similarity`, `gate_pass`, `gate_reason`
+- `tracker_name`, `imgsz`, `conf_threshold`, `iou_threshold`
+
+全選手CSV `all_tracks.csv`:
+
+- `frame_index`, `time_sec`, `track_id`
+- `bbox`, `bbox_x1`, `bbox_y1`, `bbox_x2`, `bbox_y2`
+- `foot_x`, `foot_y`, `confidence`
+- `role_label`, `team_label`
+- `color_features`
+- `pitch_x_m`, `pitch_y_m`: `pitch_config.json` がある場合のみ
+- `target_score`, `gate_pass`, `gate_reason`
 
 分析後CSVで追加される列:
 
@@ -234,6 +533,14 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 - `raw_speed_km_h`, `speed_outlier_flag`
 - `distance_from_prev_m`
 - `total_distance_m`
+
+補間後CSV `tracks_interpolated.csv` で追加される列:
+
+- `interpolated_flag`
+- `interpolation_method`
+- `interpolation_confidence`
+- `source_track_id`
+- `original_lost_flag`
 
 ピッチ座標変換にはbbox中心ではなく、足元位置 `foot_x`, `foot_y` を使います。`analyze_track.py` は `speed_km_h >= 40` を外れ値として扱い、前後の値から補間して距離と速度を再計算します。
 
@@ -247,8 +554,20 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 - `data/output/track_log.json` の `tracking_success_rate` を確認する
 - lostが多い場合は `--conf 0.15` など少し下げて再実行する
 - ID入れ替わりが多い場合は `--model yolov8s.pt` を試す
+- ByteTrackでIDが飛ぶ場合は `--tracker botsort.yaml` を試す
+- 遠景で検出漏れが多い場合は `--imgsz 1280` 以上を試す
+- レフリーへ枠が移る場合はreferee filterが有効か確認する
+- 別人へ飛ぶ場合は `--strict-target-lock` をONにする
+- まだ飛ぶ場合は `--min-target-score` を上げ、`--max-pixel-jump` を下げる
+- 対象チーム以外に飛ぶ場合はteam filterが有効か確認する
+- lostが短い区間は `interpolate_lost.py` で補間してから分析する
+- 補間後は `compare_tracks.py --project projects/<name>` でrawとの差分を確認する
+- 重要シーン確認には `generate_clips.py --project projects/<name>` でイベントクリップを生成する
+- 長いlost区間は自動補間の信頼度が低いので `tracks_corrected.csv` で手動補正する
 - GPUで不安定な場合は `--device cpu` でまず正しく動くか確認する
 - キャリブレーション点の番号順と実座標順が一致しているか確認する
+- キャリブレーションは4点だけでなく、8点以上を画面全体に散らしてクリックする
+- `pitch_warp_preview.png` でピッチ外枠、センターライン、ペナルティエリア、ゴールエリアの見え方を確認する
 
 ## 推奨撮影条件
 
@@ -269,6 +588,9 @@ python analyze_track.py --csv data/output/track.csv --pitch-config config/pitch_
 - 単眼固定カメラのため、奥行きや接地位置の推定には限界があります。
 - 選手同士が重なる場面ではIDが入れ替わることがあります。
 - bbox下辺中央を足元として使うため、姿勢、影、遮蔽、検出bboxの揺れで誤差が出ます。
+- 緑ユニフォームは芝と色が近く、色特徴だけでは対象選手の再同定が不安定になることがあります。
+- レフリー除外はルールベースの色判定なので、黒や蛍光色ユニフォームの選手は誤除外される場合があります。
+- Lost補間は前後フレームからの推定なので、長い欠損や画面外移動では信頼度が下がります。
 - ホモグラフィは平面近似なので、カメラの歪みやピッチ外の高さ方向の情報は補正できません。
 - 速度はフレーム間距離からの推定で、検出ブレを平滑化しているため公式計測の精度ではありません。
 
@@ -290,6 +612,7 @@ python analyze_track.py --csv data/output/dummy_track.csv --pitch-config config/
 - GPUで落ちる: `--device cpu` で再実行してください。
 - キャリブレーションに失敗する: 点の順番、同一直線上に点が並んでいないか、4点以上あるかを確認してください。
 - 追跡が外れる: `track.csv` の該当フレームを修正するか、`--start-frame` を変えて再実行してください。
+- レフリーを追ってしまう: referee filterを有効にし、必要に応じて `debug/frames` の `target_score` 表示を確認してください。
 
 ## 今後追加すべき機能
 

@@ -6,10 +6,11 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.utils import ensure_dir, save_json
+from src.utils import configure_utf8_stdio, ensure_dir, save_json
 
 
 def main() -> int:
+    configure_utf8_stdio()
     input_dir = Path("data/input")
     output_dir = Path("data/output")
     config_dir = Path("config")

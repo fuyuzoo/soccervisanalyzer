@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -10,6 +12,19 @@ import numpy as np
 
 class AppError(Exception):
     """ユーザーにそのまま表示できるアプリ用エラー。"""
+
+
+def configure_utf8_stdio() -> None:
+    """WindowsでもCLI/GUIログをUTF-8として扱いやすくする。"""
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    os.environ.setdefault("PYTHONUTF8", "1")
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 def ensure_parent_dir(path: str | Path) -> None:

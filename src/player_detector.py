@@ -18,19 +18,21 @@ class Detection:
 
 
 class YoloPersonDetector:
-    """Ultralytics YOLO + ByteTrackでpersonクラスだけを追跡する薄いラッパー。"""
+    """Ultralytics YOLOのtrack機能でpersonクラスだけを追跡する薄いラッパー。"""
 
     def __init__(
         self,
         model_path: str = "yolov8n.pt",
         conf: float = 0.25,
-        imgsz: int = 960,
+        imgsz: int = 1280,
+        iou: float = 0.7,
         device: str = "auto",
         tracker_config: str = "bytetrack.yaml",
     ) -> None:
         self.model_path = model_path
         self.conf = conf
         self.imgsz = imgsz
+        self.iou = iou
         self.device = self._resolve_device(device)
         self.tracker_config = tracker_config
 
@@ -52,6 +54,7 @@ class YoloPersonDetector:
 
         print_info(f"YOLOモデルを読み込みました: {model_path}")
         print_info(f"推論デバイス: {self.device}")
+        print_info(f"tracker: {self.tracker_config} / imgsz={self.imgsz} / conf={self.conf} / iou={self.iou}")
 
     def track_frame(self, frame) -> list[Detection]:
         try:
@@ -61,6 +64,7 @@ class YoloPersonDetector:
                 tracker=self.tracker_config,
                 classes=[0],
                 conf=self.conf,
+                iou=self.iou,
                 imgsz=self.imgsz,
                 device=self.device,
                 verbose=False,

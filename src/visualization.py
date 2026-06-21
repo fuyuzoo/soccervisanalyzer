@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from .player_tracker import TrackRecord
+from .player_tracker import ScoredCandidate, TrackRecord
 from .utils import ensure_parent_dir
 
 
@@ -53,7 +53,9 @@ def draw_tracking_overlay(
     y2 = int(record.bbox_y2 or 0)
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
     cv2.circle(frame, (int(record.foot_x or 0), int(record.foot_y or 0)), 5, (0, 255, 0), -1)
-    label = f"target id={record.track_id}"
+    label = f"TARGET id={record.track_id}"
+    if record.target_score is not None:
+        label += f" score={record.target_score:.2f}"
     if record.event:
         label += f" {record.event}"
     cv2.putText(
@@ -66,6 +68,65 @@ def draw_tracking_overlay(
         2,
         cv2.LINE_AA,
     )
+
+
+def draw_candidate_debug_overlay(
+    frame,
+    candidates: list[ScoredCandidate],
+    target_track_id: int | None,
+    target_lost: bool = False,
+) -> None:
+    """debug/frames用に全候補の役割とtarget_scoreを描画する。"""
+    if target_lost:
+        cv2.putText(
+            frame,
+            "LOST",
+            (20, 112),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (30, 30, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    for candidate in candidates:
+        det = candidate.detection
+        x1, y1, x2, y2 = [int(v) for v in det.bbox]
+        is_target = (
+            det.track_id == target_track_id
+            and not candidate.excluded_by_referee_filter
+            and not candidate.excluded_by_team_filter
+            and not candidate.excluded_by_gate
+            and not target_lost
+        )
+        if candidate.role_label == "referee":
+            color = (255, 80, 255)
+            label = "REFEREE"
+        elif is_target:
+            color = (0, 220, 255)
+            label = "TARGET"
+        else:
+            color = (210, 210, 210)
+            label = "CANDIDATE"
+        if candidate.excluded_by_referee_filter:
+            label += " referee_excluded"
+        if candidate.excluded_by_team_filter:
+            label += " team_excluded"
+        if candidate.excluded_by_gate:
+            label += " gate_excluded"
+        label += f" id={det.track_id} score={candidate.target_score:.2f}"
+        label += f" team={candidate.team_label} role={candidate.role_label}"
+        label += " gate_pass" if candidate.gate_pass else " gate_fail"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(
+            frame,
+            label,
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
 
 
 def save_pixel_trajectory(track_df: pd.DataFrame, output_path: str | Path, frame_width: int, frame_height: int) -> None:

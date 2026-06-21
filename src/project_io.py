@@ -11,6 +11,7 @@ from .utils import AppError, ensure_dir, load_json, save_json
 PROJECTS_DIR = Path("projects")
 PROJECT_FILE_NAME = "project.json"
 PROJECT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+RUN_NAME_PATTERN = PROJECT_NAME_PATTERN
 
 
 def utc_now_iso() -> str:
@@ -23,6 +24,17 @@ def validate_project_name(project_name: str) -> str:
     if not PROJECT_NAME_PATTERN.match(project_name):
         raise AppError("プロジェクト名には英数字、ハイフン、アンダースコアのみ使用できます。")
     return project_name
+
+
+def validate_run_name(run_name: str | None) -> str | None:
+    if run_name is None:
+        return None
+    run_name = str(run_name).strip()
+    if not run_name:
+        return None
+    if not RUN_NAME_PATTERN.match(run_name):
+        raise AppError("run名には英数字、ハイフン、アンダースコアのみ使用できます。")
+    return run_name
 
 
 def project_dir_from_name(project_name: str, projects_root: str | Path = PROJECTS_DIR) -> Path:
@@ -44,36 +56,68 @@ def project_json_path(project_dir: str | Path) -> Path:
     return Path(project_dir) / PROJECT_FILE_NAME
 
 
-def ensure_project_dirs(project_dir: str | Path) -> dict[str, Path]:
+def ensure_project_dirs(project_dir: str | Path, run_name: str | None = None) -> dict[str, Path]:
     project_dir = Path(project_dir)
-    paths = get_project_paths(project_dir)
-    for key in ("project_dir", "source_dir", "cache_dir", "outputs_dir", "debug_dir", "debug_frames_dir"):
+    paths = get_project_paths(project_dir, run_name=run_name)
+    for key in (
+        "project_dir",
+        "source_dir",
+        "cache_dir",
+        "outputs_dir",
+        "clips_dir",
+        "debug_dir",
+        "debug_frames_dir",
+        "debug_interpolation_dir",
+        "runs_dir",
+    ):
         ensure_dir(paths[key])
+    if paths.get("run_dir") is not None:
+        ensure_dir(paths["run_dir"])
     return paths
 
 
-def get_project_paths(project_dir: str | Path) -> dict[str, Path]:
+def get_project_paths(project_dir: str | Path, run_name: str | None = None) -> dict[str, Path]:
     project_dir = Path(project_dir)
+    run_name = validate_run_name(run_name)
+    runs_dir = project_dir / "runs"
+    run_dir = runs_dir / run_name if run_name else None
+    storage_dir = run_dir or project_dir
     return {
         "project_dir": project_dir,
+        "runs_dir": runs_dir,
+        "run_name": run_name,
+        "run_dir": run_dir,
+        "run_config_json": (run_dir / "run_config.json") if run_dir else project_dir / "run_config.json",
         "project_json": project_dir / PROJECT_FILE_NAME,
         "source_dir": project_dir / "source",
-        "cache_dir": project_dir / "cache",
-        "outputs_dir": project_dir / "outputs",
-        "debug_dir": project_dir / "debug",
-        "debug_frames_dir": project_dir / "debug" / "frames",
-        "tracks_raw_csv": project_dir / "cache" / "tracks_raw.csv",
-        "tracks_corrected_csv": project_dir / "cache" / "tracks_corrected.csv",
-        "lost_frames_csv": project_dir / "cache" / "lost_frames.csv",
-        "track_log_json": project_dir / "cache" / "track_log.json",
-        "pitch_config_json": project_dir / "cache" / "pitch_config.json",
-        "result_video": project_dir / "outputs" / "result.mp4",
-        "trajectory_png": project_dir / "outputs" / "trajectory.png",
-        "track_analyzed_csv": project_dir / "outputs" / "track_analyzed.csv",
-        "pitch_trajectory_png": project_dir / "outputs" / "pitch_trajectory.png",
-        "heatmap_png": project_dir / "outputs" / "heatmap.png",
-        "speed_graph_png": project_dir / "outputs" / "speed_graph.png",
-        "summary_json": project_dir / "outputs" / "summary.json",
+        "cache_dir": storage_dir / "cache",
+        "outputs_dir": storage_dir / "outputs",
+        "clips_dir": storage_dir / "outputs" / "clips",
+        "debug_dir": storage_dir / "debug",
+        "debug_frames_dir": storage_dir / "debug" / "frames",
+        "debug_interpolation_dir": storage_dir / "debug" / "interpolation",
+        "tracks_raw_csv": storage_dir / "cache" / "tracks_raw.csv",
+        "all_tracks_csv": storage_dir / "cache" / "all_tracks.csv",
+        "tracks_interpolated_csv": storage_dir / "cache" / "tracks_interpolated.csv",
+        "tracks_corrected_csv": storage_dir / "cache" / "tracks_corrected.csv",
+        "lost_frames_csv": storage_dir / "cache" / "lost_frames.csv",
+        "interpolation_log_json": storage_dir / "cache" / "interpolation_log.json",
+        "track_log_json": storage_dir / "cache" / "track_log.json",
+        "target_profile_json": storage_dir / "cache" / "target_profile.json",
+        "pitch_config_json": storage_dir / "cache" / "pitch_config.json",
+        "result_video": storage_dir / "outputs" / "result.mp4",
+        "pitch_calibration_overlay_png": storage_dir / "outputs" / "pitch_calibration_overlay.png",
+        "pitch_warp_preview_png": storage_dir / "outputs" / "pitch_warp_preview.png",
+        "trajectory_png": storage_dir / "outputs" / "trajectory.png",
+        "interpolated_trajectory_png": storage_dir / "outputs" / "interpolated_trajectory.png",
+        "track_comparison_png": storage_dir / "outputs" / "track_comparison.png",
+        "track_comparison_report_json": storage_dir / "outputs" / "track_comparison_report.json",
+        "track_analyzed_csv": storage_dir / "outputs" / "track_analyzed.csv",
+        "pitch_trajectory_png": storage_dir / "outputs" / "pitch_trajectory.png",
+        "heatmap_png": storage_dir / "outputs" / "heatmap.png",
+        "speed_graph_png": storage_dir / "outputs" / "speed_graph.png",
+        "summary_json": storage_dir / "outputs" / "summary.json",
+        "clips_manifest_json": storage_dir / "outputs" / "clips" / "clips_manifest.json",
     }
 
 
@@ -112,6 +156,24 @@ def save_project(project_dir: str | Path, project: dict[str, Any]) -> None:
     save_json(project_json_path(project_dir), project)
 
 
+def update_project_run(project: dict[str, Any], run_name: str, run_data: dict[str, Any]) -> None:
+    run_name = validate_run_name(run_name)
+    if run_name is None:
+        return
+    project["runs"] = project.get("runs", {})
+    current = project["runs"].get(run_name, {})
+    current.update(run_data)
+    current["updated_at"] = utc_now_iso()
+    project["runs"][run_name] = current
+
+
+def list_project_runs(project_dir: str | Path) -> list[str]:
+    runs_dir = Path(project_dir) / "runs"
+    if not runs_dir.exists():
+        return []
+    return sorted(path.name for path in runs_dir.iterdir() if path.is_dir())
+
+
 def default_project_document(
     project_name: str,
     project_dir: str | Path,
@@ -124,6 +186,17 @@ def default_project_document(
     total_frames: int,
     model: str,
     device: str,
+    tracker: str = "bytetrack.yaml",
+    imgsz: int = 1280,
+    conf: float = 0.25,
+    iou: float = 0.7,
+    referee_filter_enabled: bool = True,
+    team_filter_enabled: bool = True,
+    target_team: str = "team_a",
+    strict_target_lock: bool = False,
+    min_target_score: float = 0.45,
+    max_pixel_jump: float | None = None,
+    max_meter_jump: float = 2.0,
 ) -> dict[str, Any]:
     project_dir = Path(project_dir)
     paths = get_project_paths(project_dir)
@@ -141,28 +214,54 @@ def default_project_document(
         "total_frames": int(total_frames),
         "model": model,
         "device": device,
+        "tracker": tracker,
+        "imgsz": int(imgsz),
+        "conf": float(conf),
+        "iou": float(iou),
+        "referee_filter_enabled": bool(referee_filter_enabled),
+        "team_filter_enabled": bool(team_filter_enabled),
+        "target_team": target_team,
+        "strict_target_lock": bool(strict_target_lock),
+        "min_target_score": float(min_target_score),
+        "max_pixel_jump": max_pixel_jump,
+        "max_meter_jump": float(max_meter_jump),
         "target_player": {
             "start_frame": None,
             "initial_roi_xywh": None,
             "initial_track_id": None,
             "final_track_id": None,
+            "profile_path": path_for_project_json(project_dir, paths["target_profile_json"]),
+            "target_team": target_team,
         },
         "pitch": {
             "config_path": path_for_project_json(project_dir, paths["pitch_config_json"]),
+            "overlay_path": path_for_project_json(project_dir, paths["pitch_calibration_overlay_png"]),
+            "warp_preview_path": path_for_project_json(project_dir, paths["pitch_warp_preview_png"]),
             "pitch_width_m": 105.0,
             "pitch_height_m": 68.0,
             "calibration_frame_index": None,
         },
         "cache_paths": {
             "tracks_raw_csv": path_for_project_json(project_dir, paths["tracks_raw_csv"]),
+            "all_tracks_csv": path_for_project_json(project_dir, paths["all_tracks_csv"]),
+            "tracks_interpolated_csv": path_for_project_json(project_dir, paths["tracks_interpolated_csv"]),
             "tracks_corrected_csv": path_for_project_json(project_dir, paths["tracks_corrected_csv"]),
             "lost_frames_csv": path_for_project_json(project_dir, paths["lost_frames_csv"]),
             "track_log_json": path_for_project_json(project_dir, paths["track_log_json"]),
+            "interpolation_log_json": path_for_project_json(project_dir, paths["interpolation_log_json"]),
+            "target_profile_json": path_for_project_json(project_dir, paths["target_profile_json"]),
             "pitch_config_json": path_for_project_json(project_dir, paths["pitch_config_json"]),
         },
         "output_paths": {
             "result_video": path_for_project_json(project_dir, paths["result_video"]),
+            "clips_dir": path_for_project_json(project_dir, paths["clips_dir"]),
+            "clips_manifest_json": path_for_project_json(project_dir, paths["clips_manifest_json"]),
+            "pitch_calibration_overlay_png": path_for_project_json(project_dir, paths["pitch_calibration_overlay_png"]),
+            "pitch_warp_preview_png": path_for_project_json(project_dir, paths["pitch_warp_preview_png"]),
             "trajectory_png": path_for_project_json(project_dir, paths["trajectory_png"]),
+            "interpolated_trajectory_png": path_for_project_json(project_dir, paths["interpolated_trajectory_png"]),
+            "track_comparison_png": path_for_project_json(project_dir, paths["track_comparison_png"]),
+            "track_comparison_report_json": path_for_project_json(project_dir, paths["track_comparison_report_json"]),
             "track_analyzed_csv": path_for_project_json(project_dir, paths["track_analyzed_csv"]),
             "pitch_trajectory_png": path_for_project_json(project_dir, paths["pitch_trajectory_png"]),
             "heatmap_png": path_for_project_json(project_dir, paths["heatmap_png"]),
@@ -172,4 +271,5 @@ def default_project_document(
         "tracking": {},
         "analysis": {},
         "summary": {},
+        "runs": {},
     }
