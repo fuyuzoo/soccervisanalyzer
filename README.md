@@ -179,6 +179,7 @@ GUI MVPでできること:
 - Tracking画面でrun nameを指定し、設定ごとの結果を `runs/` 配下へ保存
 - Analysis画面とResults画面でrunを選択して、補間・分析・比較・クリップ生成・結果確認
 - Analysis画面で分析レポートを生成し、Results画面でTeam分類、Referee分類、SAM利用率、平均mask quality、平均person ratioをカード表示
+- Results画面で推定ポジション、総移動距離、スプリント回数、平均速度、最高速度、滞在ヒートマップ、Movement Heatmapを確認
 - `run_tracker.py --project ...` の実行
 - `calibrate_pitch.py --project ...` の実行
 - Lost補間の実行
@@ -464,6 +465,41 @@ python compare_tracks.py --project projects/match_001
 
 `pitch_config.json` がある場合はメートル座標で距離・速度を比較します。ない場合は画像座標で軌跡比較を行い、距離・速度系のメートル指標は未計算になります。
 
+### 4. サッカー分析
+
+`analyze_track.py` は距離・速度だけでなく、対象選手の行動分析、ポジション分析、エリア分析も出力します。
+
+```powershell
+python analyze_track.py --project projects/match_001 --run-name botsort_strict
+```
+
+追加出力:
+
+- `outputs/zone_statistics.json`: ピッチを `Defensive Third` / `Middle Third` / `Attacking Third` と `Left` / `Center` / `Right` に分けた9ゾーンの滞在時間、滞在率、ゾーン遷移回数
+- `outputs/position_estimation.json`: 平均位置、行動範囲、攻守方向からのルールベース推定ポジション。候補は `GK`, `CB`, `LB`, `RB`, `DMF`, `CMF`, `AMF`, `LW`, `RW`, `ST`
+- `outputs/sprint_report.json`: スプリント回数、継続時間、最高スプリント速度、平均スプリント速度
+- `outputs/activity_report.json`: 総移動距離、高強度走行距離、低強度移動距離、停止時間、平均速度、最高速度
+- `outputs/heatmap_occupancy.png`: 滞在ヒートマップ
+- `outputs/heatmap_movement.png`: 移動距離で重み付けしたMovement Heatmap
+
+スプリント判定はMVPではルールベースです。必要に応じて以下を調整してください。
+
+```powershell
+python analyze_track.py --project projects/match_001 --run-name botsort_strict --sprint-speed-km-h 25 --sprint-min-duration-sec 1.0
+```
+
+`generate_clips.py` は `track_analyzed.csv` に `sprint_flag` がある場合、`sprint_events` もクリップ生成対象にします。
+
+```powershell
+python generate_clips.py --project projects/match_001 --run-name botsort_strict
+```
+
+`generate_analysis_report.py` は、SAM分類レポートに加えて `Position Summary`, `Zone Summary`, `Sprint Summary`, `Activity Summary` を `analysis_report.md` へ統合します。
+
+```powershell
+python generate_analysis_report.py --project projects/match_001 --run-name botsort_strict
+```
+
 ### 4. ピッチキャリブレーション
 
 プロジェクト方式:
@@ -602,7 +638,7 @@ python generate_clips.py --project projects/match_001 --pre-sec 3 --post-sec 3
 - `projects/<name>/cache/mask_analytics.csv`: SAM mask品質と分類confidenceを追加した分析用CSV
 - `projects/<name>/outputs/team_classification_report.json`: チーム分類サマリー
 - `projects/<name>/outputs/role_classification_report.json`: レフリー/選手分類サマリー
-- `projects/<name>/outputs/analysis_report.json`: tracking/interpolation/team/role/SAMの統合レポート
+- `projects/<name>/outputs/analysis_report.json`: tracking/interpolation/team/role/SAM/position/zone/sprint/activityの統合レポート
 - `projects/<name>/outputs/analysis_report.md`: 人が読みやすいMarkdown版レポート
 
 `generate_clips.py`:

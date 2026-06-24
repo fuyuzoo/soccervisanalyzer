@@ -219,6 +219,50 @@ def save_heatmap(df: pd.DataFrame, output_path: str | Path, pitch_width_m: float
     plt.close()
 
 
+def save_occupancy_heatmap(df: pd.DataFrame, output_path: str | Path, pitch_width_m: float, pitch_height_m: float) -> None:
+    ensure_parent_dir(output_path)
+    valid = df["pitch_x_m"].notna() & df["pitch_y_m"].notna() & (~df["lost_flag"].astype(bool))
+    plt.figure(figsize=(11, 7))
+    _draw_pitch_base(pitch_width_m, pitch_height_m)
+    if valid.any():
+        plt.hist2d(
+            df.loc[valid, "pitch_x_m"],
+            df.loc[valid, "pitch_y_m"],
+            bins=[42, 28],
+            range=[[0, pitch_width_m], [0, pitch_height_m]],
+            cmap="magma",
+            alpha=0.82,
+        )
+        plt.colorbar(label="occupancy frames")
+    plt.title("Occupancy Heatmap")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=180)
+    plt.close()
+
+
+def save_movement_heatmap(df: pd.DataFrame, output_path: str | Path, pitch_width_m: float, pitch_height_m: float) -> None:
+    ensure_parent_dir(output_path)
+    valid = df["pitch_x_m"].notna() & df["pitch_y_m"].notna() & (~df["lost_flag"].astype(bool))
+    weights = pd.to_numeric(df.get("distance_from_prev_m", pd.Series(0.0, index=df.index)), errors="coerce").fillna(0.0)
+    plt.figure(figsize=(11, 7))
+    _draw_pitch_base(pitch_width_m, pitch_height_m)
+    if valid.any():
+        plt.hist2d(
+            df.loc[valid, "pitch_x_m"],
+            df.loc[valid, "pitch_y_m"],
+            bins=[42, 28],
+            range=[[0, pitch_width_m], [0, pitch_height_m]],
+            weights=weights.loc[valid],
+            cmap="viridis",
+            alpha=0.82,
+        )
+        plt.colorbar(label="movement distance [m]")
+    plt.title("Movement Heatmap")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=180)
+    plt.close()
+
+
 def save_speed_graph(df: pd.DataFrame, output_path: str | Path) -> None:
     ensure_parent_dir(output_path)
     plt.figure(figsize=(11, 4.8))

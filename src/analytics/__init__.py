@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .utils import AppError, ensure_parent_dir, load_json, transform_points_homography
+from ..utils import AppError, ensure_parent_dir, load_json, transform_points_homography
 
 
 REQUIRED_TRACK_COLUMNS = {
@@ -77,7 +77,6 @@ def analyze_track(
         df.loc[valid, "pitch_y_m"] = transformed[:, 1]
 
     window = max(1, int(smoothing_window))
-    # 解析は手動修正済みCSVを再利用できるよう、元座標を残しつつ平滑化列を内部的に使う。
     df["_smooth_x_m"] = df["pitch_x_m"].rolling(window=window, min_periods=1, center=True).median()
     df["_smooth_y_m"] = df["pitch_y_m"].rolling(window=window, min_periods=1, center=True).median()
 
@@ -98,7 +97,6 @@ def analyze_track(
     raw_speed_km_h = speed_m_s * 3.6
     outlier_flag = (raw_speed_km_h >= max_speed_km_h) & valid & prev_valid
 
-    # 誤検出やID入れ替わり由来の極端なジャンプは、上限クリップではなく欠損扱いにして前後から補間する。
     speed_km_h = raw_speed_km_h.mask(outlier_flag)
     speed_km_h = speed_km_h.interpolate(method="linear", limit_direction="both").fillna(0.0)
     speed_km_h = speed_km_h.rolling(window=window, min_periods=1, center=True).median()

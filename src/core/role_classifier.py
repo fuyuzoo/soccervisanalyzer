@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .player_identity import crop_bbox, dominant_colors_hsv, split_body_regions
+from .player_identity import crop_bbox, crop_mask_for_bbox, dominant_colors_hsv, split_body_regions
 
 
 @dataclass(frozen=True)
@@ -15,14 +15,18 @@ class RoleClassification:
     reason: str = ""
 
 
-def classify_role(frame, bbox: tuple[float, float, float, float]) -> RoleClassification:
+def classify_role(frame, bbox: tuple[float, float, float, float], mask=None) -> RoleClassification:
     """上半身色だけを見る簡易ルールベース分類。"""
     crop = crop_bbox(frame, bbox)
     if crop.size == 0:
         return RoleClassification("unknown", 0.0, "empty_bbox")
 
     upper, _lower = split_body_regions(crop)
-    colors = dominant_colors_hsv(upper, k=2)
+    crop_mask = crop_mask_for_bbox(mask, bbox, frame.shape) if mask is not None else None
+    upper_mask = None
+    if crop_mask is not None and crop_mask.any():
+        upper_mask, _lower_mask = split_body_regions(crop_mask)
+    colors = dominant_colors_hsv(upper, upper_mask, k=2)
     if not colors:
         return RoleClassification("unknown", 0.0, "no_color")
 
@@ -33,12 +37,13 @@ def classify_role(frame, bbox: tuple[float, float, float, float]) -> RoleClassif
     referee_score, reason = referee_color_score(hue, saturation, value)
     referee_score *= min(1.0, max(0.35, ratio + 0.25))
     if referee_score >= 0.58:
-        return RoleClassification("referee", float(np.clip(referee_score, 0.0, 1.0)), reason)
+        suffix = "_masked" if upper_mask is not None else ""
+        return RoleClassification("referee", float(np.clip(referee_score, 0.0, 1.0)), reason + suffix)
 
     # かなり曖昧な色はunknownにして、候補から強くは落とさない。
     if saturation < 20 and value < 100:
         return RoleClassification("unknown", 0.35, "dark_low_saturation")
-    return RoleClassification("player", 0.5, "default_player")
+    return RoleClassification("player", 0.5, "default_player_masked" if upper_mask is not None else "default_player")
 
 
 def referee_color_score(hue: float, saturation: float, value: float) -> tuple[float, str]:

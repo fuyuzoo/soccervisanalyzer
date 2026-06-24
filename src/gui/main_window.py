@@ -503,6 +503,8 @@ class MainWindow(QMainWindow):
             "average_speed_km_h": SummaryCard("average_speed_km_h", "km/h"),
             "lost_frame_count": SummaryCard("lost_frame_count"),
             "total_processed_frames": SummaryCard("total_processed_frames"),
+            "estimated_position": SummaryCard("estimated position"),
+            "sprint_count": SummaryCard("sprint count"),
             "team_a_count": SummaryCard("TEAM_A"),
             "team_b_count": SummaryCard("TEAM_B"),
             "team_unknown_count": SummaryCard("TEAM unknown"),
@@ -549,6 +551,10 @@ class MainWindow(QMainWindow):
                 ("track_log_json", "track_log.json"),
                 ("track_comparison_report_json", "track_comparison_report.json"),
                 ("analysis_report_json", "analysis_report.json"),
+                ("zone_statistics_json", "zone_statistics.json"),
+                ("position_estimation_json", "position_estimation.json"),
+                ("sprint_report_json", "sprint_report.json"),
+                ("activity_report_json", "activity_report.json"),
                 ("team_classification_report_json", "team_classification_report.json"),
                 ("role_classification_report_json", "role_classification_report.json"),
                 ("clips_manifest_json", "clips_manifest.json"),
@@ -566,6 +572,8 @@ class MainWindow(QMainWindow):
             "pitch_trajectory_png": ImagePreviewWidget("pitch_trajectory.png"),
             "interpolated_trajectory_png": ImagePreviewWidget("interpolated_trajectory.png"),
             "heatmap_png": ImagePreviewWidget("heatmap.png"),
+            "heatmap_occupancy_png": ImagePreviewWidget("heatmap_occupancy.png"),
+            "heatmap_movement_png": ImagePreviewWidget("heatmap_movement.png"),
             "speed_graph_png": ImagePreviewWidget("speed_graph.png"),
             "trajectory_png": ImagePreviewWidget("trajectory.png"),
         }
@@ -1338,10 +1346,35 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "role_classification_report.json",
             missing_ok=True,
         )
+        zone_statistics_json = self._read_json_safely(
+            paths["zone_statistics_json"],
+            "zone_statistics.json",
+            missing_ok=True,
+        )
+        position_estimation_json = self._read_json_safely(
+            paths["position_estimation_json"],
+            "position_estimation.json",
+            missing_ok=True,
+        )
+        sprint_report_json = self._read_json_safely(
+            paths["sprint_report_json"],
+            "sprint_report.json",
+            missing_ok=True,
+        )
+        activity_report_json = self._read_json_safely(
+            paths["activity_report_json"],
+            "activity_report.json",
+            missing_ok=True,
+        )
         tracking_json = project_json.get("tracking", {}) if isinstance(project_json.get("tracking"), dict) else {}
         sam_summary = analysis_report_json.get("sam_summary", {}) if isinstance(analysis_report_json, dict) else {}
         team_summary = analysis_report_json.get("team_summary", {}) if isinstance(analysis_report_json, dict) else {}
         role_summary = analysis_report_json.get("role_summary", {}) if isinstance(analysis_report_json, dict) else {}
+        if isinstance(analysis_report_json, dict):
+            position_estimation_json = analysis_report_json.get("position_summary") or position_estimation_json
+            zone_statistics_json = analysis_report_json.get("zone_summary") or zone_statistics_json
+            sprint_report_json = analysis_report_json.get("sprint_summary") or sprint_report_json
+            activity_report_json = analysis_report_json.get("activity_summary") or activity_report_json
         if not team_summary:
             team_summary = team_report_json
         if not role_summary:
@@ -1355,8 +1388,8 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                 tracking_json,
             ),
             "total_distance_m": summary_json.get("total_distance_m"),
-            "max_speed_km_h": summary_json.get("max_speed_km_h"),
-            "average_speed_km_h": summary_json.get("average_speed_km_h"),
+            "max_speed_km_h": summary_json.get("max_speed_km_h") or activity_report_json.get("max_speed_km_h"),
+            "average_speed_km_h": summary_json.get("average_speed_km_h") or activity_report_json.get("average_speed_km_h"),
             "lost_frame_count": self._pick_value("lost_frame_count", summary_json, track_log_json, tracking_json),
             "total_processed_frames": self._pick_value(
                 "total_processed_frames",
@@ -1364,6 +1397,8 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                 tracking_json,
                 fallback_key="processed_frames",
             ),
+            "estimated_position": summary_json.get("estimated_position") or position_estimation_json.get("estimated_position"),
+            "sprint_count": summary_json.get("sprint_count") or sprint_report_json.get("sprint_count"),
             "team_a_count": team_summary.get("team_a_count"),
             "team_b_count": team_summary.get("team_b_count"),
             "team_unknown_count": team_summary.get("unknown_count"),
@@ -1411,6 +1446,10 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                 if paths["track_comparison_report_json"].exists()
                 else "未生成",
                 "analysis_report_json": "あり" if paths["analysis_report_json"].exists() else "未生成",
+                "zone_statistics_json": "あり" if paths["zone_statistics_json"].exists() else "未生成",
+                "position_estimation_json": "あり" if paths["position_estimation_json"].exists() else "未生成",
+                "sprint_report_json": "あり" if paths["sprint_report_json"].exists() else "未生成",
+                "activity_report_json": "あり" if paths["activity_report_json"].exists() else "未生成",
                 "team_classification_report_json": "あり"
                 if paths["team_classification_report_json"].exists()
                 else "未生成",
@@ -1439,6 +1478,10 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "track_comparison_report_json",
             "analysis_report_json",
             "analysis_report_md",
+            "zone_statistics_json",
+            "position_estimation_json",
+            "sprint_report_json",
+            "activity_report_json",
             "team_classification_report_json",
             "role_classification_report_json",
             "mask_analytics_csv",
@@ -1455,6 +1498,8 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "track_analyzed_csv",
             "pitch_trajectory_png",
             "heatmap_png",
+            "heatmap_occupancy_png",
+            "heatmap_movement_png",
             "speed_graph_png",
             "summary_json",
         ]

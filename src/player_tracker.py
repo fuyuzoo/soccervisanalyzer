@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import math
 
@@ -10,12 +11,19 @@ from .core.player_identity import (
     create_target_profile,
     extract_bbox_color_features,
     color_similarity_from_features,
+    masked_color_similarity_from_features,
     position_similarity,
 )
 from .core.role_classifier import classify_role
 from .core.team_classifier import classify_team_from_features, normalize_team_label
 from .player_detector import Detection
 from .utils import AppError, bbox_center, bbox_iou, roi_to_xyxy, transform_points_homography
+
+
+SAM_SCORE_WEIGHTS = {
+    "masked_color": 0.75,
+    "team": 0.25,
+}
 
 
 @dataclass
@@ -40,6 +48,16 @@ class ScoredCandidate:
     excluded_by_referee_filter: bool = False
     excluded_by_team_filter: bool = False
     excluded_by_gate: bool = False
+    mask_available: bool = False
+    mask_person_ratio: float | None = None
+    mask_quality_score: float | None = None
+    masked_color_similarity: float | None = None
+    masked_team_label: str = ""
+    masked_role_label: str = ""
+    masked_role_score: float | None = None
+    sam_model_type: str = ""
+    sam_used: bool = False
+    sam_mask: object | None = None
 
 
 @dataclass
@@ -73,6 +91,15 @@ class TrackRecord:
     imgsz: int | None = None
     conf_threshold: float | None = None
     iou_threshold: float | None = None
+    mask_available: bool = False
+    mask_person_ratio: float | None = None
+    mask_quality_score: float | None = None
+    masked_color_similarity: float | None = None
+    masked_team_label: str = ""
+    masked_role_label: str = ""
+    masked_role_score: float | None = None
+    sam_model_type: str = ""
+    sam_used: bool = False
 
     @classmethod
     def from_detection(
@@ -112,6 +139,15 @@ class TrackRecord:
             target_score=candidate.target_score if candidate else None,
             gate_pass=candidate.gate_pass if candidate else None,
             gate_reason=candidate.gate_reason if candidate else "",
+            mask_available=candidate.mask_available if candidate else False,
+            mask_person_ratio=candidate.mask_person_ratio if candidate else None,
+            mask_quality_score=candidate.mask_quality_score if candidate else None,
+            masked_color_similarity=candidate.masked_color_similarity if candidate else None,
+            masked_team_label=candidate.masked_team_label if candidate else "",
+            masked_role_label=candidate.masked_role_label if candidate else "",
+            masked_role_score=candidate.masked_role_score if candidate else None,
+            sam_model_type=candidate.sam_model_type if candidate else "",
+            sam_used=candidate.sam_used if candidate else False,
         )
 
     @classmethod
@@ -142,6 +178,8 @@ class TrackRecord:
             target_score=None,
             gate_pass=False,
             gate_reason=event,
+            mask_available=False,
+            sam_used=False,
         )
 
 
@@ -161,6 +199,10 @@ class TargetPlayerTracker:
         strict_target_lock: bool = False,
         min_target_score: float = 0.45,
         homography_matrix: list[list[float]] | None = None,
+        sam_mask_provider=None,
+        sam_weight: float = 0.0,
+        sam_min_person_ratio: float = 0.45,
+        sam_score_mode: str = "off",
     ) -> None:
         self.fps = fps
         self.reid_max_lost_frames = reid_max_lost_frames
@@ -173,6 +215,10 @@ class TargetPlayerTracker:
         self.strict_target_lock = strict_target_lock
         self.min_target_score = min_target_score
         self.homography_matrix = homography_matrix
+        self.sam_mask_provider = sam_mask_provider
+        self.sam_weight = float(max(0.0, min(1.0, sam_weight)))
+        self.sam_min_person_ratio = float(max(0.0, sam_min_person_ratio))
+        self.sam_score_mode = sam_score_mode if sam_score_mode in {"off", "weak", "normal"} else "off"
         self.target_track_id: int | None = None
         self.last_foot: tuple[float, float] | None = None
         self.previous_foot: tuple[float, float] | None = None
@@ -183,7 +229,14 @@ class TargetPlayerTracker:
         self.target_profile: dict | None = None
         self.last_candidates: list[ScoredCandidate] = []
 
-    def initialize(self, frame, frame_index: int, detections: list[Detection], roi: tuple[int, int, int, int]) -> Detection:
+    def initialize(
+        self,
+        frame,
+        frame_index: int,
+        detections: list[Detection],
+        roi: tuple[int, int, int, int],
+        target_profile_override: dict | None = None,
+    ) -> Detection:
         if not detections:
             raise AppError(
                 "最初のフレームで人物を検出できませんでした。\n"
@@ -202,9 +255,18 @@ class TargetPlayerTracker:
         self.last_bbox = best.bbox
         self.last_pitch_foot = self.pitch_point(best.foot)
         self.lost_frames = 0
-        self.target_profile = create_target_profile(frame, best.bbox, frame_index)
+        if target_profile_override:
+            self.target_profile = deepcopy(target_profile_override)
+        else:
+            sam_result = self.extract_sam_features(frame, frame_index, best, force=True)
+            self.target_profile = create_target_profile(
+                frame,
+                best.bbox,
+                frame_index,
+                sam_features=sam_result.features if sam_result and sam_result.mask_available else None,
+            )
         self.target_profile["target_team"] = self.target_team
-        self.last_candidates = self.score_candidates(frame, detections, ignore_referee_filter=True)
+        self.last_candidates = self.score_candidates(frame, detections, frame_index, ignore_referee_filter=True)
         return best
 
     def update(self, frame, frame_index: int, detections: list[Detection]) -> TrackRecord:
@@ -212,7 +274,7 @@ class TargetPlayerTracker:
         if self.target_track_id is None:
             raise AppError("対象選手が初期化されていません。")
 
-        candidates = self.score_candidates(frame, detections)
+        candidates = self.score_candidates(frame, detections, frame_index)
         self.last_candidates = candidates
         selectable = [candidate for candidate in candidates if not candidate.excluded_by_referee_filter]
         if selectable:
@@ -237,19 +299,42 @@ class TargetPlayerTracker:
         self.lost_frames += 1
         return TrackRecord.lost(frame_index, time_sec, self.target_track_id, event="lost_low_confidence")
 
-    def score_candidates(self, frame, detections: list[Detection], ignore_referee_filter: bool = False) -> list[ScoredCandidate]:
+    def score_candidates(
+        self,
+        frame,
+        detections: list[Detection],
+        frame_index: int,
+        ignore_referee_filter: bool = False,
+    ) -> list[ScoredCandidate]:
         scored: list[ScoredCandidate] = []
         for detection in detections:
+            sam_result = self.extract_sam_features(frame, frame_index, detection)
+            sam_reliable = self.is_sam_reliable(sam_result)
+            sam_mask = sam_result.mask if sam_reliable else None
             role = classify_role(frame, detection.bbox)
-            is_referee = role.label == "referee"
+            masked_role = classify_role(frame, detection.bbox, mask=sam_mask) if sam_mask is not None else role
+            use_sam_for_decision = self.sam_score_mode in {"weak", "normal"} and self.sam_weight > 0.0
+            use_sam_for_classification = self.sam_score_mode == "normal" and self.sam_weight > 0.0
+            effective_role = masked_role if (use_sam_for_classification and sam_mask is not None) else role
+            is_referee = effective_role.label == "referee"
             color_features = extract_bbox_color_features(frame, detection.bbox)
-            team = classify_team_from_features(color_features, self.target_profile, self.target_team, role.label)
+            if sam_result and sam_result.features:
+                color_features.update(sam_result.features)
+            team = classify_team_from_features(color_features, self.target_profile, self.target_team, effective_role.label)
+            masked_team = classify_team_from_features(
+                color_features,
+                self.target_profile,
+                self.target_team,
+                effective_role.label,
+                prefer_mask=True,
+            ) if sam_reliable and color_features.get("mask_available") else team
+            effective_team = masked_team if (use_sam_for_classification and sam_reliable and color_features.get("mask_available")) else team
             gate_pass, gate_reason, distance_px, distance_m, pitch_point = self.evaluate_gate(detection)
             excluded_by_referee = bool(is_referee and self.referee_filter_enabled and not ignore_referee_filter)
             excluded_by_team = bool(
                 self.team_filter_enabled
                 and not ignore_referee_filter
-                and team.label != self.target_team
+                and effective_team.label != self.target_team
             )
             excluded_by_gate = bool(
                 not ignore_referee_filter
@@ -258,12 +343,13 @@ class TargetPlayerTracker:
             )
             same_id = 1.0 if detection.track_id == self.target_track_id else 0.0
             color_score = color_similarity_from_features(color_features, self.target_profile)
+            masked_color_score = masked_color_similarity_from_features(color_features, self.target_profile)
             position_score = position_similarity(self.last_foot, detection.foot, self.reid_max_distance_px)
             direction_score = self.direction_similarity(detection.foot)
             size_score = bbox_size_similarity(detection.bbox, self.target_profile)
             non_referee_score = 0.0 if is_referee else 1.0
-            team_score = 1.0 if team.label == self.target_team else (0.25 if team.label == "unknown" else 0.0)
-            target_score = (
+            team_score = 1.0 if effective_team.label == self.target_team else (0.25 if effective_team.label == "unknown" else 0.0)
+            base_score = (
                 same_id * 0.22
                 + team_score * 0.25
                 + position_score * 0.25
@@ -272,6 +358,19 @@ class TargetPlayerTracker:
                 + color_score * 0.06
                 + non_referee_score * 0.05
             )
+            target_score = base_score
+            if masked_color_score is not None and sam_reliable and use_sam_for_decision:
+                mask_quality = float(sam_result.mask_quality_score or 0.0)
+                mask_ratio_score = self.mask_ratio_score(float(sam_result.mask_person_ratio or 0.0))
+                sam_trust = float(max(0.0, min(1.0, mask_quality * mask_ratio_score)))
+                masked_team_score = 1.0 if masked_team.label == self.target_team else (0.25 if masked_team.label == "unknown" else 0.0)
+                sam_signal = (
+                    masked_color_score * SAM_SCORE_WEIGHTS["masked_color"]
+                    + masked_team_score * SAM_SCORE_WEIGHTS["team"]
+                )
+                # SAM特徴が悪い場合は減点せず使わない。weak/normalとも従来スコアを下げない。
+                target_score = base_score + self.sam_weight * sam_trust * max(0.0, sam_signal - base_score)
+                target_score = min(1.0, target_score)
             if not gate_pass:
                 target_score *= 0.25
             if excluded_by_referee or excluded_by_team or excluded_by_gate:
@@ -279,10 +378,10 @@ class TargetPlayerTracker:
             scored.append(
                 ScoredCandidate(
                     detection=detection,
-                    role_label=role.label,
-                    role_score=role.score,
-                    team_label=team.label,
-                    team_score=team.score,
+                    role_label=effective_role.label,
+                    role_score=effective_role.score,
+                    team_label=effective_team.label,
+                    team_score=effective_team.score,
                     color_similarity=float(color_score),
                     position_similarity=float(position_score),
                     direction_similarity=float(direction_score),
@@ -298,9 +397,43 @@ class TargetPlayerTracker:
                     excluded_by_referee_filter=excluded_by_referee,
                     excluded_by_team_filter=excluded_by_team,
                     excluded_by_gate=excluded_by_gate,
+                    mask_available=bool((sam_result and sam_result.mask_available) or False),
+                    mask_person_ratio=sam_result.mask_person_ratio if sam_result else None,
+                    mask_quality_score=sam_result.mask_quality_score if sam_result else None,
+                    masked_color_similarity=float(masked_color_score) if masked_color_score is not None else None,
+                    masked_team_label=masked_team.label if sam_reliable and color_features.get("mask_available") else "",
+                    masked_role_label=masked_role.label if sam_mask is not None else "",
+                    masked_role_score=masked_role.score if sam_mask is not None else None,
+                    sam_model_type=sam_result.sam_model_type if sam_result else "",
+                    sam_used=bool((sam_result and sam_result.sam_used) or False),
+                    sam_mask=sam_result.mask if sam_result else None,
                 )
             )
         return scored
+
+    def extract_sam_features(self, frame, frame_index: int, detection: Detection, force: bool = False):
+        if self.sam_mask_provider is None:
+            return None
+        return self.sam_mask_provider.extract_for_detection(frame, frame_index, detection, force=force)
+
+    @staticmethod
+    def mask_ratio_score(mask_person_ratio: float) -> float:
+        if mask_person_ratio <= 0:
+            return 0.0
+        if mask_person_ratio < 0.18:
+            return float(max(0.0, mask_person_ratio / 0.18) * 0.55)
+        if mask_person_ratio > 0.92:
+            return 0.75
+        return 1.0
+
+    def is_sam_reliable(self, sam_result) -> bool:
+        if sam_result is None or not sam_result.mask_available:
+            return False
+        if sam_result.mask_quality_score is None or float(sam_result.mask_quality_score) < 0.60:
+            return False
+        if float(sam_result.mask_person_ratio or 0.0) < self.sam_min_person_ratio:
+            return False
+        return True
 
     def evaluate_gate(self, detection: Detection) -> tuple[bool, str, float | None, float | None, tuple[float, float] | None]:
         current_foot = detection.foot

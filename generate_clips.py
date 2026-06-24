@@ -90,6 +90,7 @@ def merge_analyzed_metrics(df: pd.DataFrame, analyzed_path: Path) -> pd.DataFram
         "pitch_x_m",
         "pitch_y_m",
         "speed_outlier_flag",
+        "sprint_flag",
     ]
     available = ["frame_index", *[col for col in metric_cols if col in analyzed]]
     if len(available) <= 1:
@@ -268,6 +269,16 @@ def collect_events(df: pd.DataFrame) -> list[dict[str, Any]]:
     for span in contiguous_spans(df, df["interpolated_flag"]):
         add_span_event(events, "interpolated_events", span, len(span), "frames")
 
+    if "sprint_flag" in df:
+        sprint_flag = as_bool_series(df["sprint_flag"], df.index)
+        for span in contiguous_spans(df, sprint_flag):
+            if "speed_km_h" in span and span["speed_km_h"].notna().any():
+                max_speed = float(span["speed_km_h"].max())
+                source_frame = int(span.loc[span["speed_km_h"].idxmax(), "frame_index"])
+                add_span_event(events, "sprint_events", span, max_speed, "km/h", source_frame)
+            else:
+                add_span_event(events, "sprint_events", span, len(span), "frames")
+
     for span in contiguous_spans(df, df["speed_outlier_flag"]):
         if "speed_km_h" in span and span["speed_km_h"].notna().any():
             max_speed = float(span["speed_km_h"].max())
@@ -315,6 +326,7 @@ def event_file_prefix(event_type: str) -> str:
     return {
         "lost_events": "lost",
         "interpolated_events": "interpolated",
+        "sprint_events": "sprint",
         "speed_outliers": "speed_outlier",
     }.get(event_type, event_type)
 

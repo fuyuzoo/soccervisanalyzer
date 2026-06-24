@@ -151,6 +151,26 @@ def write_markdown(path: Path, report: dict[str, Any]) -> None:
     lines.extend(["", "## SAM Summary"])
     for key, value in report["sam_summary"].items():
         lines.append(f"- {key}: {value}")
+    lines.extend(["", "## Position Summary"])
+    for key, value in report.get("position_summary", {}).items():
+        lines.append(f"- {key}: {value}")
+    lines.extend(["", "## Zone Summary"])
+    zone_summary = report.get("zone_summary", {})
+    for key in ["most_occupied_zone", "zone_transition_count", "total_valid_time_sec", "attack_direction"]:
+        if key in zone_summary:
+            lines.append(f"- {key}: {zone_summary.get(key)}")
+    for zone_name, zone_data in (zone_summary.get("zones") or {}).items():
+        lines.append(
+            f"- {zone_name}: {zone_data.get('dwell_time_sec', 0):.2f}s "
+            f"({zone_data.get('dwell_rate', 0):.2%})"
+        )
+    lines.extend(["", "## Sprint Summary"])
+    for key, value in report.get("sprint_summary", {}).items():
+        if key != "events":
+            lines.append(f"- {key}: {value}")
+    lines.extend(["", "## Activity Summary"])
+    for key, value in report.get("activity_summary", {}).items():
+        lines.append(f"- {key}: {value}")
     lines.extend(["", "## Recommendations"])
     for item in report["recommendations"]:
         lines.append(f"- {item}")
@@ -175,7 +195,15 @@ def run(args: argparse.Namespace) -> None:
     team = summarize_team_classification(enriched)
     role = summarize_role_classification(enriched)
     sam = summarize_mask_quality(enriched)
+    zone = safe_json(paths["zone_statistics_json"])
+    position = safe_json(paths["position_estimation_json"])
+    sprint = safe_json(paths["sprint_report_json"])
+    activity = safe_json(paths["activity_report_json"])
     recommendations = build_recommendations(tracking, team, role, sam)
+    if not zone:
+        recommendations.append("ゾーン分析が未生成です。先に analyze_track.py --project ... を実行してください。")
+    if not sprint:
+        recommendations.append("スプリント分析が未生成です。先に analyze_track.py --project ... を実行してください。")
 
     team_report = {
         "created_at": utc_now_iso(),
@@ -200,6 +228,10 @@ def run(args: argparse.Namespace) -> None:
         "team_summary": team,
         "role_summary": role,
         "sam_summary": sam,
+        "position_summary": position,
+        "zone_summary": zone,
+        "sprint_summary": sprint,
+        "activity_summary": activity,
         "recommendations": recommendations,
     }
 
@@ -226,6 +258,10 @@ def run(args: argparse.Namespace) -> None:
                     "sam_summary": sam,
                     "team_summary": team,
                     "role_summary": role,
+                    "position_summary": position,
+                    "zone_summary": zone,
+                    "sprint_summary": sprint,
+                    "activity_summary": activity,
                 }
             },
         )
@@ -239,6 +275,10 @@ def run(args: argparse.Namespace) -> None:
             "sam_summary": sam,
             "team_summary": team,
             "role_summary": role,
+            "position_summary": position,
+            "zone_summary": zone,
+            "sprint_summary": sprint,
+            "activity_summary": activity,
         }
     save_project(project_dir, project)
 
