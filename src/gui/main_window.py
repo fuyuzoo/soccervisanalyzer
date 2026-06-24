@@ -35,12 +35,12 @@ from PySide6.QtWidgets import (
 )
 
 from src.cli.commands import python_script_command
-from src.pitch_calibration import DEFAULT_RECOMMENDED_POINT_LABELS, PITCH_POINT_LABELS
+from src.pitch_calibration import DEFAULT_RECOMMENDED_POINT_LABELS, PITCH_POINT_DESCRIPTIONS_JA, PITCH_POINT_LABELS
 from src.project.project_io import get_project_paths, list_project_runs, load_project, resolve_project_path
 from src.utils import AppError
 
 from .video_preview import VideoPreviewWidget
-from .widgets import FilePicker, ImagePreviewWidget, KeyValuePanel, ReadOnlyTextBox, StatusLabel, SummaryCard
+from .widgets import FilePicker, ImagePreviewWidget, KeyValuePanel, PitchGuideWidget, ReadOnlyTextBox, StatusLabel, SummaryCard
 from .worker import CommandWorker
 
 
@@ -331,6 +331,9 @@ class MainWindow(QMainWindow):
         self.calibration_frame_spin.setRange(0, 2_000_000_000)
         self.calibration_point_combo = QComboBox()
         self.calibration_point_combo.addItems(PITCH_POINT_LABELS)
+        self.calibration_point_combo.currentTextChanged.connect(self.update_calibration_guide)
+        self.calibration_selected_point_label = QLabel()
+        self.calibration_selected_point_label.setWordWrap(True)
         self.add_calibration_point_button = QPushButton("点名を追加")
         self.undo_calibration_point_button = QPushButton("undo last point")
         self.clear_calibration_points_button = QPushButton("clear points")
@@ -341,6 +344,7 @@ class MainWindow(QMainWindow):
         self.calibration_points_list.setMinimumHeight(140)
         for label in DEFAULT_RECOMMENDED_POINT_LABELS:
             self.calibration_points_list.addItem(label)
+        self.calibration_points_list.currentRowChanged.connect(lambda _row: self.update_calibration_guide())
         self.run_calibration_button = QPushButton("キャリブレーション実行")
         self.run_calibration_button.clicked.connect(self.run_calibration)
         self.pitch_config_status = StatusLabel()
@@ -360,17 +364,41 @@ class MainWindow(QMainWindow):
                 ("outlier_count", "outlier_count"),
             ],
         )
+        self.calibration_quality_warning_label = QLabel("")
+        self.calibration_quality_warning_label.setWordWrap(True)
+        self.calibration_pitch_guide = PitchGuideWidget()
+        self.calibration_click_guide = QLabel(
+            "推奨クリック順:\n"
+            "1. 四隅\n"
+            "2. センターライン\n"
+            "3. ペナルティエリア角\n"
+            "4. ゴールポスト/ゴールエリア\n\n"
+            "最低4点、推奨8点以上。\n"
+            "斜め撮影では画面全体に散らしてクリックしてください。"
+        )
+        self.calibration_click_guide.setWordWrap(True)
         form.addRow("Project", self.calibration_project_label)
         form.addRow("calibration frame", self.calibration_frame_spin)
         form.addRow("基準点", self.calibration_point_combo)
+        form.addRow("現在選択中", self.calibration_selected_point_label)
         form.addRow("", point_button_row)
         form.addRow("クリック順", self.calibration_points_list)
         form.addRow("pitch_config.json", self.pitch_config_status)
         form.addRow("", self.run_calibration_button)
 
-        layout.addWidget(form_box)
+        guide_box = QGroupBox("ピッチガイド")
+        guide_layout = QVBoxLayout(guide_box)
+        guide_layout.addWidget(self.calibration_pitch_guide)
+        guide_layout.addWidget(self.calibration_click_guide)
+
+        calibration_top_row = QHBoxLayout()
+        calibration_top_row.addWidget(form_box, 1)
+        calibration_top_row.addWidget(guide_box, 1)
+        layout.addLayout(calibration_top_row)
         layout.addWidget(self.calibration_quality_panel)
+        layout.addWidget(self.calibration_quality_warning_label)
         layout.addStretch(1)
+        self.update_calibration_guide()
         return page
 
     def _build_analysis_page(self) -> QWidget:
@@ -707,18 +735,45 @@ class MainWindow(QMainWindow):
     def calibration_point_labels(self) -> list[str]:
         return [self.calibration_points_list.item(index).text() for index in range(self.calibration_points_list.count())]
 
+    def update_calibration_guide(self) -> None:
+        if not hasattr(self, "calibration_pitch_guide"):
+            return
+        selected = self.calibration_point_combo.currentText().strip() if hasattr(self, "calibration_point_combo") else ""
+        description = PITCH_POINT_DESCRIPTIONS_JA.get(selected, selected or "-")
+        self.calibration_selected_point_label.setText(f"{selected}: {description}")
+        labels = self.calibration_point_labels()
+        self.calibration_pitch_guide.set_state(selected, labels, labels)
+
+    def update_calibration_quality_feedback(self, values: dict) -> None:
+        quality = str(values.get("calibration_quality") or "").lower()
+        mean_error = values.get("reprojection_error_mean")
+        max_error = values.get("reprojection_error_max")
+        if quality in {"bad", "warning"}:
+            self.calibration_quality_warning_label.setText(
+                "警告: calibration quality が低めです。点数を増やし、画面全体に散らしてクリックしてください。"
+            )
+        elif quality:
+            self.calibration_quality_warning_label.setText(
+                f"quality={quality} / mean={mean_error or '-'} / max={max_error or '-'}"
+            )
+        else:
+            self.calibration_quality_warning_label.setText("")
+
     def add_calibration_point_label(self) -> None:
         label = self.calibration_point_combo.currentText().strip()
         if label:
             self.calibration_points_list.addItem(label)
+        self.update_calibration_guide()
 
     def undo_calibration_point_label(self) -> None:
         count = self.calibration_points_list.count()
         if count > 0:
             self.calibration_points_list.takeItem(count - 1)
+        self.update_calibration_guide()
 
     def clear_calibration_point_labels(self) -> None:
         self.calibration_points_list.clear()
+        self.update_calibration_guide()
 
     def run_tracking(self) -> None:
         if not self.require_project():
@@ -1216,17 +1271,17 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             else {}
         )
         pitch_project = project.get("pitch", {}) if isinstance(project.get("pitch"), dict) else {}
-        self.calibration_quality_panel.set_values(
-            {
-                "calibration_quality": pitch_config.get("calibration_quality") or pitch_project.get("calibration_quality"),
-                "reprojection_error_mean": pitch_config.get("reprojection_error_mean")
-                or pitch_project.get("reprojection_error_mean"),
-                "reprojection_error_max": pitch_config.get("reprojection_error_max")
-                or pitch_project.get("reprojection_error_max"),
-                "inlier_count": pitch_config.get("inlier_count") or pitch_project.get("inlier_count"),
-                "outlier_count": pitch_config.get("outlier_count") or pitch_project.get("outlier_count"),
-            }
-        )
+        calibration_quality_values = {
+            "calibration_quality": pitch_config.get("calibration_quality") or pitch_project.get("calibration_quality"),
+            "reprojection_error_mean": pitch_config.get("reprojection_error_mean")
+            or pitch_project.get("reprojection_error_mean"),
+            "reprojection_error_max": pitch_config.get("reprojection_error_max")
+            or pitch_project.get("reprojection_error_max"),
+            "inlier_count": pitch_config.get("inlier_count") or pitch_project.get("inlier_count"),
+            "outlier_count": pitch_config.get("outlier_count") or pitch_project.get("outlier_count"),
+        }
+        self.calibration_quality_panel.set_values(calibration_quality_values)
+        self.update_calibration_quality_feedback(calibration_quality_values)
         project_runs = project.get("runs", {}) if isinstance(project.get("runs"), dict) else {}
         selected_run = (
             project_runs.get(self.current_tracking_run_name(), {})

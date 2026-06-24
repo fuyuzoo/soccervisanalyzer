@@ -3,8 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
@@ -18,6 +18,16 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QVBoxLayout,
     QWidget,
+)
+
+from src.pitch_calibration import (
+    DEFAULT_PITCH_HEIGHT_M,
+    DEFAULT_PITCH_WIDTH_M,
+    GOAL_AREA_DEPTH_M,
+    GOAL_AREA_WIDTH_M,
+    PENALTY_AREA_DEPTH_M,
+    PENALTY_AREA_WIDTH_M,
+    pitch_point_presets,
 )
 
 
@@ -186,6 +196,103 @@ class ImagePreviewWidget(QGroupBox):
         )
         self.image_label.setText("")
         self.image_label.setPixmap(scaled)
+
+
+class PitchGuideWidget(QFrame):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setMinimumSize(420, 285)
+        self.setObjectName("pitchGuide")
+        self.pitch_width_m = DEFAULT_PITCH_WIDTH_M
+        self.pitch_height_m = DEFAULT_PITCH_HEIGHT_M
+        self.selected_label = ""
+        self.clicked_labels: list[str] = []
+        self.point_order: list[str] = []
+
+    def set_state(self, selected_label: str, clicked_labels: list[str], point_order: list[str]) -> None:
+        self.selected_label = selected_label
+        self.clicked_labels = list(clicked_labels)
+        self.point_order = list(point_order)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#0f1318"))
+
+        margin = 24
+        available = self.rect().adjusted(margin, margin, -margin, -margin)
+        scale = min(available.width() / self.pitch_width_m, available.height() / self.pitch_height_m)
+        pitch_w = self.pitch_width_m * scale
+        pitch_h = self.pitch_height_m * scale
+        left = available.left() + (available.width() - pitch_w) / 2.0
+        top = available.top() + (available.height() - pitch_h) / 2.0
+        pitch_rect = QRectF(left, top, pitch_w, pitch_h)
+
+        def pt(x_m: float, y_m: float) -> QPointF:
+            return QPointF(left + x_m * scale, top + y_m * scale)
+
+        def rect(x_m: float, y_m: float, w_m: float, h_m: float) -> QRectF:
+            p = pt(x_m, y_m)
+            return QRectF(p.x(), p.y(), w_m * scale, h_m * scale)
+
+        line_pen = QPen(QColor("#d8f3dc"), 2)
+        thin_pen = QPen(QColor("#95d5b2"), 1)
+        painter.setPen(line_pen)
+        painter.setBrush(QColor("#173d2b"))
+        painter.drawRect(pitch_rect)
+        painter.setPen(thin_pen)
+        painter.drawLine(pt(self.pitch_width_m / 2.0, 0), pt(self.pitch_width_m / 2.0, self.pitch_height_m))
+        painter.drawEllipse(pt(self.pitch_width_m / 2.0, self.pitch_height_m / 2.0), 9.15 * scale, 9.15 * scale)
+        painter.setBrush(QColor("#ffd166"))
+        painter.drawEllipse(pt(self.pitch_width_m / 2.0, self.pitch_height_m / 2.0), 4, 4)
+
+        penalty_top = (self.pitch_height_m - PENALTY_AREA_WIDTH_M) / 2.0
+        goal_area_top = (self.pitch_height_m - GOAL_AREA_WIDTH_M) / 2.0
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(line_pen)
+        painter.drawRect(rect(0, penalty_top, PENALTY_AREA_DEPTH_M, PENALTY_AREA_WIDTH_M))
+        painter.drawRect(rect(self.pitch_width_m - PENALTY_AREA_DEPTH_M, penalty_top, PENALTY_AREA_DEPTH_M, PENALTY_AREA_WIDTH_M))
+        painter.drawRect(rect(0, goal_area_top, GOAL_AREA_DEPTH_M, GOAL_AREA_WIDTH_M))
+        painter.drawRect(rect(self.pitch_width_m - GOAL_AREA_DEPTH_M, goal_area_top, GOAL_AREA_DEPTH_M, GOAL_AREA_WIDTH_M))
+        painter.setPen(QColor("#ffd166"))
+        painter.drawText(pt(1.2, 4.0), "left_goal")
+        painter.drawText(pt(self.pitch_width_m - 17.0, 4.0), "right_goal")
+        painter.setPen(QColor("#c9d1d9"))
+        painter.drawText(pt(self.pitch_width_m / 2.0 + 1.0, 4.0), "center line")
+
+        presets = pitch_point_presets(self.pitch_width_m, self.pitch_height_m)
+        clicked = set(self.clicked_labels)
+        visible = list(dict.fromkeys([*self.point_order, self.selected_label]))
+        for label in visible:
+            if label not in presets:
+                continue
+            x_m, y_m = presets[label]
+            p = pt(x_m, y_m)
+            is_selected = label == self.selected_label
+            is_clicked = label in clicked
+            if is_selected:
+                color = QColor("#ff4d6d")
+                radius = 7
+            elif is_clicked:
+                color = QColor("#2ea043")
+                radius = 5
+            else:
+                color = QColor("#8b949e")
+                radius = 4
+            painter.setPen(QPen(QColor("#0f1318"), 2))
+            painter.setBrush(color)
+            painter.drawEllipse(p, radius + 2, radius + 2)
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.drawEllipse(p, radius, radius)
+            index = self.point_order.index(label) + 1 if label in self.point_order else None
+            if index is not None:
+                painter.setPen(QColor("#ffffff"))
+                painter.drawText(p + QPointF(8, -8), str(index))
+
+        painter.setPen(QColor("#e6edf3"))
+        painter.drawText(self.rect().adjusted(12, 8, -12, -8), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, "selected: " + (self.selected_label or "-"))
 
 
 def make_group(title: str, body: QWidget) -> QGroupBox:

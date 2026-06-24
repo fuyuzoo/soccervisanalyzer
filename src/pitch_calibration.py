@@ -113,6 +113,38 @@ def pitch_point_presets(pitch_width_m: float, pitch_height_m: float) -> dict[str
 
 PITCH_POINT_LABELS = list(pitch_point_presets(DEFAULT_PITCH_WIDTH_M, DEFAULT_PITCH_HEIGHT_M).keys())
 
+PITCH_POINT_DESCRIPTIONS_JA = {
+    "top_left_corner": "左上コーナー",
+    "top_right_corner": "右上コーナー",
+    "bottom_left_corner": "左下コーナー",
+    "bottom_right_corner": "右下コーナー",
+    "center_spot": "センタースポット",
+    "halfway_top_touchline": "センターライン上側タッチライン交点",
+    "halfway_bottom_touchline": "センターライン下側タッチライン交点",
+    "left_goal_center": "左ゴール中央",
+    "right_goal_center": "右ゴール中央",
+    "left_goal_left_post": "左ゴール上側ポスト",
+    "left_goal_right_post": "左ゴール下側ポスト",
+    "right_goal_left_post": "右ゴール上側ポスト",
+    "right_goal_right_post": "右ゴール下側ポスト",
+    "left_penalty_area_top_left": "左ペナルティエリア上側ゴールライン角",
+    "left_penalty_area_top_right": "左ペナルティエリア上側内角",
+    "left_penalty_area_bottom_left": "左ペナルティエリア下側ゴールライン角",
+    "left_penalty_area_bottom_right": "左ペナルティエリア下側内角",
+    "right_penalty_area_top_left": "右ペナルティエリア上側内角",
+    "right_penalty_area_top_right": "右ペナルティエリア上側ゴールライン角",
+    "right_penalty_area_bottom_left": "右ペナルティエリア下側内角",
+    "right_penalty_area_bottom_right": "右ペナルティエリア下側ゴールライン角",
+    "left_goal_area_top_left": "左ゴールエリア上側ゴールライン角",
+    "left_goal_area_top_right": "左ゴールエリア上側内角",
+    "left_goal_area_bottom_left": "左ゴールエリア下側ゴールライン角",
+    "left_goal_area_bottom_right": "左ゴールエリア下側内角",
+    "right_goal_area_top_left": "右ゴールエリア上側内角",
+    "right_goal_area_top_right": "右ゴールエリア上側ゴールライン角",
+    "right_goal_area_bottom_left": "右ゴールエリア下側内角",
+    "right_goal_area_bottom_right": "右ゴールエリア下側ゴールライン角",
+}
+
 
 def default_corner_world_points(pitch_width_m: float, pitch_height_m: float) -> list[list[float]]:
     presets = pitch_point_presets(pitch_width_m, pitch_height_m)
@@ -214,8 +246,29 @@ def collect_image_points(frame, point_labels: list[str]) -> list[list[float]]:
                 cv2.LINE_AA,
             )
         next_label = point_labels[len(points)] if len(points) < len(point_labels) else "done"
+        next_description = PITCH_POINT_DESCRIPTIONS_JA.get(next_label, next_label)
+        cv2.rectangle(display, (12, 8), (760, 96), (0, 0, 0), -1)
+        cv2.putText(
+            display,
+            f"NEXT {len(points) + 1}/{len(point_labels)}: {next_label}",
+            (24, 42),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.95,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            display,
+            next_description,
+            (24, 78),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.82,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
         help_lines = [
-            f"Click point {len(points) + 1}/{len(point_labels)}: {next_label}",
             "Enter: save / Backspace: undo / C: clear / Esc: cancel",
             "Use 8+ well-spread line intersections for better accuracy.",
         ]
@@ -223,7 +276,7 @@ def collect_image_points(frame, point_labels: list[str]) -> list[list[float]]:
             cv2.putText(
                 display,
                 text,
-                (20, 34 + line_index * 30),
+                (20, 126 + line_index * 30),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.72,
                 (20, 220, 20),
