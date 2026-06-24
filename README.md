@@ -62,13 +62,45 @@ python experiment_sam_mask.py --project projects/test-001 --run-name botsort_str
 - `cache/sam_mask_features.csv`
 - `cache/sam_mask_report.json`
 
+Phase 2のrun_tracker統合実験:
+
+```powershell
+python run_tracker.py --project projects/test-001 --run-name sam_mask_test --tracker botsort.yaml --imgsz 1280 --strict-target-lock --use-sam-mask --sam-checkpoint checkpoints/sam_vit_b_01ec64.pth --sam-model-type vit_b --max-frames 300
+```
+
+`--use-sam-mask` を付けたときだけSAM optional依存を読み込み、YOLO/BoT-SORTのbboxをSAM1のbox promptへ渡して人物mask特徴を作ります。生成したmaskは `cache/sam_masks/` にnpzとして保存し、再実行時は可能な範囲で再利用します。
+
+SAMあり/なしを正確に比較する場合は、baseline runの `target_profile.json` を再利用してください。既存 `target_profile.json` を `--target-profile` に指定すると、手動ROI選択をスキップし、`initial_frame` と `initial_bbox` から同じ初期trackを選びます。
+
+```powershell
+python run_tracker.py --project projects/test-001 --run-name sam_mask_diagnostic_same_roi --tracker botsort.yaml --imgsz 1280 --strict-target-lock --target-profile projects/test-001/runs/botsort_strict/cache/target_profile.json --use-sam-mask --sam-score-mode off --sam-checkpoint checkpoints/sam_vit_b_01ec64.pth --sam-model-type vit_b --max-frames 300
+```
+
+追加オプション:
+
+- `--sam-checkpoint`: SAM1 checkpoint
+- `--sam-model-type`: `vit_b`, `vit_l`, `vit_h`
+- `--sam-cache-dir`: mask cache保存先
+- `--sam-frame-step`: SAM実行フレーム間隔
+- `--sam-only-low-confidence`: 低confidence候補だけSAM実行
+- `--sam-min-mask-quality`: 有効mask扱いする最低quality
+- `--sam-weight`: target_scoreへSAM補助を反映する重み。デフォルトは `0.0`
+- `--sam-min-person-ratio`: SAM特徴を使う最低mask_person_ratio。デフォルトは `0.45`
+- `--sam-score-mode`: `off`, `weak`, `normal`。デフォルトは必ず `off`
+
+SAMありrunでは `tracks_raw.csv`, `tracks_sam_assisted.csv`, `all_tracks.csv` に `mask_available`, `mask_person_ratio`, `mask_quality_score`, `masked_color_similarity`, `masked_team_label`, `masked_role_label`, `masked_role_score`, `sam_model_type`, `sam_used` を追加します。`--use-sam-mask` を付けない通常runは従来通り動作します。
+
+現時点では、SAMは追跡判断には使わず、mask特徴分析用として扱います。デフォルトの `--sam-score-mode off` では、SAM mask生成、masked_color_similarity記録、team/role分類の参考値出力、debug overlay、comparison/reportだけを行い、target_score本体と候補選択はSAMなしロジックと同じになるようにします。改善が見える場合だけ `weak` を試し、`normal` は比較用の実験モードとして扱ってください。
+
+SAMありrunでlostが増える場合は `--sam-score-mode off` に戻してください。実験的にscoreへ入れる場合も、まず `--sam-weight 0.05` のように低くし、`--sam-min-person-ratio 0.45` のように上げてください。
+
 SAMあり/なしの定量比較:
 
 ```powershell
 python compare_sam_results.py --project projects/test-001 --run-name botsort_strict
 ```
 
-比較には、通常トラッキングCSVとSAM補助ありトラッキングCSVが必要です。通常側は `tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_raw.csv` の順で自動選択します。SAM補助あり側は、run配下またはproject直下の `cache/tracks_sam_assisted.csv`、`cache/tracks_sam_interpolated.csv`、`cache/tracks_sam.csv` を探します。別名で保存している場合は `--sam-track-csv` で指定してください。
+比較には、通常トラッキングCSVとSAM補助ありトラッキングCSVが必要です。通常側は、run指定時はproject直下の `tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_raw.csv` を優先して探し、見つからなければrun配下を使います。SAM補助あり側は、run配下またはproject直下の `cache/tracks_sam_assisted.csv`、`cache/tracks_sam_interpolated.csv`、`cache/tracks_sam.csv` を探します。別名で保存している場合は `--baseline-csv` や `--sam-track-csv` で指定してください。
 
 ```powershell
 python compare_sam_results.py --project projects/test-001 --run-name botsort_strict --sam-track-csv projects/test-001/runs/botsort_strict/cache/tracks_sam_assisted.csv
@@ -88,10 +120,34 @@ python compare_sam_results.py --project projects/test-001 --run-name botsort_str
 - `average_target_score`
 - `average_color_similarity`
 - `average_masked_color_similarity`
+- `average_mask_quality_score`
+- `average_mask_person_ratio`
 - `processing_time_sec`
 - `fps_processed`
+- `sam_used_frame_count`
+- `sam_used_detection_count`
 
 グラフでは、target_score推移、lost発生箇所、補間箇所、SAM使用箇所を確認できます。SAM補助ありCSVがまだ無い場合は、何が足りないかを日本語で表示して終了します。`compare_sam_results.py` はSAMモデルをimportしないため、SAM未インストール環境でも実行できます。
+
+SAMありrunで `tracking_success_rate` が低下したり `lost_frame_count` が増えた場合、`sam_comparison_report.json` の `summary.warnings` に警告を出します。
+
+SAM mask品質・チーム分類・レフリー分類の分析レポート:
+
+```powershell
+python generate_analysis_report.py --project projects/test-001 --run-name sam_mask_diagnostic_same_roi
+```
+
+このレポートは追跡判断を変更しません。`tracks_corrected.csv`、`tracks_interpolated.csv`、`tracks_sam_assisted.csv`、`tracks_raw.csv`、`all_tracks.csv` の順に既存CSVを読み、SAMのmask品質、チーム分類、レフリー分類を後処理で評価します。
+
+出力:
+
+- `cache/mask_analytics.csv`: `mask_area`, `mask_person_ratio`, `mask_bbox_iou`, `mask_quality_score`, `mask_compactness`, `mask_fragment_count`, `team_confidence`, `masked_team_confidence` を含む分析用CSV
+- `outputs/team_classification_report.json`: `team_a`, `team_b`, `unknown` 件数と平均confidence
+- `outputs/role_classification_report.json`: `player`, `referee`, `unknown` 件数とconfidence統計
+- `outputs/analysis_report.json`
+- `outputs/analysis_report.md`
+
+現フェーズの方針は、SAMでtracking_success_rateを直接上げに行くのではなく、人物マスクで芝背景を除外した特徴抽出、チーム分類、レフリー分類の信頼度を観察することです。`sam-score-mode off` を基準にし、SAMはmask生成、masked_color_similarity記録、debug overlay、分類評価、レポート生成に限定してください。
 
 SAM1/SAM2はまず検証用途です。SAM3はライセンスと環境要件が重いため、本体統合せず、別ブランチ/別環境で後日検証します。詳細は `docs/sam_experiment_notes.md` と `docs/sam_research_report.md` を参照してください。
 
@@ -122,6 +178,7 @@ GUI MVPでできること:
 - tracker、imgsz、conf、iou、referee filter、team filter、strict target lock、debug frame保存の設定
 - Tracking画面でrun nameを指定し、設定ごとの結果を `runs/` 配下へ保存
 - Analysis画面とResults画面でrunを選択して、補間・分析・比較・クリップ生成・結果確認
+- Analysis画面で分析レポートを生成し、Results画面でTeam分類、Referee分類、SAM利用率、平均mask quality、平均person ratioをカード表示
 - `run_tracker.py --project ...` の実行
 - `calibrate_pitch.py --project ...` の実行
 - Lost補間の実行
@@ -539,6 +596,14 @@ python generate_clips.py --project projects/match_001 --pre-sec 3 --post-sec 3
 
 - `projects/<name>/outputs/track_comparison.png`: raw / interpolated / correctedの比較画像
 - `projects/<name>/outputs/track_comparison_report.json`: 補間前後のlost数、成功率、距離、速度、最大ジャンプ距離などの比較レポート
+
+`generate_analysis_report.py`:
+
+- `projects/<name>/cache/mask_analytics.csv`: SAM mask品質と分類confidenceを追加した分析用CSV
+- `projects/<name>/outputs/team_classification_report.json`: チーム分類サマリー
+- `projects/<name>/outputs/role_classification_report.json`: レフリー/選手分類サマリー
+- `projects/<name>/outputs/analysis_report.json`: tracking/interpolation/team/role/SAMの統合レポート
+- `projects/<name>/outputs/analysis_report.md`: 人が読みやすいMarkdown版レポート
 
 `generate_clips.py`:
 

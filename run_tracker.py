@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import pandas as pd
 
+from src.core.mask_analytics import add_mask_analytics_columns
 from src.player_detector import YoloPersonDetector
 from src.player_tracker import TargetPlayerTracker, TrackRecord
 from src.project.project_io import (
@@ -45,7 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--imgsz", type=int, help="YOLO推論画像サイズ。未指定ならproject設定または1280")
     parser.add_argument("--iou", type=float, help="YOLO NMS IoUしきい値。未指定ならproject設定または0.7")
     parser.add_argument("--device", help="auto, cpu, cuda, 0 など。未指定ならproject設定またはauto")
-    parser.add_argument("--target-profile", help="target_profile.json の保存先。未指定ならCSV出力先またはproject cache")
+    parser.add_argument(
+        "--target-profile",
+        help="既存target_profile.jsonを指定するとROI選択をスキップして再利用する。存在しない場合は保存先として扱う",
+    )
     parser.add_argument("--target-team", choices=["team_a", "team_b"], help="対象選手のチームラベル。未指定ならproject設定またはteam_a")
     parser.add_argument(
         "--disable-referee-filter",
@@ -106,6 +110,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reid-max-lost-frames", type=int, default=30, help="近傍再同定を試す最大lostフレーム数")
     parser.add_argument("--reid-max-distance-px", type=float, default=140.0, help="近傍再同定の最大距離px")
     parser.add_argument("--debug-lost-frame-limit", type=int, default=50, help="project使用時に保存するlostデバッグフレーム数の上限")
+    parser.add_argument("--use-sam-mask", action="store_true", help="SAM1 box promptで人物mask特徴を生成しtarget_scoreへ反映する実験機能")
+    parser.add_argument("--sam-checkpoint", help="SAM1 checkpoint (.pth) のパス")
+    parser.add_argument("--sam-model-type", default="vit_b", choices=["vit_b", "vit_l", "vit_h"], help="SAM1 model type")
+    parser.add_argument("--sam-cache-dir", help="SAM mask cacheディレクトリ。未指定ならproject/runのcache/sam_masks")
+    parser.add_argument("--sam-frame-step", type=int, default=1, help="SAMを実行するフレーム間隔。1なら毎フレーム候補")
+    parser.add_argument("--sam-only-low-confidence", action="store_true", help="低confidence候補だけSAMを実行する")
+    parser.add_argument("--sam-min-mask-quality", type=float, default=0.6, help="SAM maskを有効扱いする最低quality")
+    parser.add_argument("--sam-weight", type=float, default=0.0, help="target_scoreへSAM補助を反映する重み。0ならSAMは記録のみ")
+    parser.add_argument("--sam-min-person-ratio", type=float, default=0.45, help="SAM特徴をスコア/分類に使う最低mask_person_ratio")
+    parser.add_argument(
+        "--sam-score-mode",
+        choices=["off", "weak", "normal"],
+        default="off",
+        help="SAM特徴を追跡判断に使う方式。offは記録のみ",
+    )
     parser.add_argument("--no-preview", action="store_true", help="処理中プレビューを表示しない")
     return parser
 
@@ -150,7 +169,9 @@ def candidate_to_all_track_row(candidate, frame_index: int, time_sec: float) -> 
     foot_x, foot_y = det.foot
     color_features = {
         "dominant_colors_hsv": (candidate.color_features or {}).get("dominant_colors_hsv", []),
+        "masked_dominant_colors_hsv": (candidate.color_features or {}).get("masked_dominant_colors_hsv", []),
         "color_similarity": candidate.color_similarity,
+        "masked_color_similarity": candidate.masked_color_similarity,
         "team_score": candidate.team_score,
     }
     return {
@@ -166,14 +187,39 @@ def candidate_to_all_track_row(candidate, frame_index: int, time_sec: float) -> 
         "foot_y": foot_y,
         "confidence": det.confidence,
         "role_label": candidate.role_label,
+        "role_score": candidate.role_score,
         "team_label": candidate.team_label,
+        "team_confidence": candidate.team_score,
+        "masked_team_label": candidate.masked_team_label,
+        "masked_team_confidence": candidate.masked_color_similarity if candidate.masked_team_label else None,
+        "masked_role_label": candidate.masked_role_label,
+        "masked_role_score": candidate.masked_role_score,
         "color_features": json.dumps(color_features, ensure_ascii=False),
         "pitch_x_m": candidate.pitch_x_m,
         "pitch_y_m": candidate.pitch_y_m,
         "target_score": candidate.target_score,
         "gate_pass": candidate.gate_pass,
         "gate_reason": candidate.gate_reason,
+        "mask_available": candidate.mask_available,
+        "mask_person_ratio": candidate.mask_person_ratio,
+        "mask_quality_score": candidate.mask_quality_score,
+        "masked_color_similarity": candidate.masked_color_similarity,
+        "sam_model_type": candidate.sam_model_type,
+        "sam_used": candidate.sam_used,
     }
+
+
+def bbox_to_roi_xywh(bbox: list | tuple) -> tuple[int, int, int, int]:
+    if len(bbox) < 4:
+        raise AppError("target_profile.json の initial_bbox が不正です。")
+    x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+    x = int(round(x1))
+    y = int(round(y1))
+    w = int(round(x2 - x1))
+    h = int(round(y2 - y1))
+    if w <= 0 or h <= 0:
+        raise AppError("target_profile.json の initial_bbox の幅または高さが不正です。")
+    return x, y, w, h
 
 
 def run(args: argparse.Namespace) -> None:
@@ -182,6 +228,12 @@ def run(args: argparse.Namespace) -> None:
     project_paths: dict[str, Path] | None = None
     root_project_paths: dict[str, Path] | None = None
     debug_frames_dir: Path | None = None
+    explicit_target_profile = Path(args.target_profile) if args.target_profile else None
+    target_profile_source_path: Path | None = None
+    target_profile_override: dict | None = None
+    if explicit_target_profile is not None and explicit_target_profile.exists():
+        target_profile_source_path = explicit_target_profile
+        target_profile_override = load_json(target_profile_source_path)
     if args.project:
         project, project_dir = load_project(args.project)
         root_project_paths = get_project_paths(project_dir)
@@ -242,8 +294,15 @@ def run(args: argparse.Namespace) -> None:
         args.strict_target_lock = False
     if args.save_debug_frames is None:
         args.save_debug_frames = bool(args.project)
+    if target_profile_source_path is not None and not args.project:
+        args.target_profile = str(Path(args.csv).with_name("target_profile.json"))
     args.target_profile = args.target_profile or str(Path(args.csv).with_name("target_profile.json"))
     args.all_tracks_csv = args.all_tracks_csv or str(Path(args.csv).with_name("all_tracks.csv"))
+    if args.sam_cache_dir is None:
+        if project_paths is not None:
+            args.sam_cache_dir = str(project_paths["cache_dir"] / "sam_masks")
+        else:
+            args.sam_cache_dir = str(Path(args.csv).parent / "sam_masks")
 
     reader = VideoReader(args.video)
     try:
@@ -264,13 +323,42 @@ def run(args: argparse.Namespace) -> None:
         homography_matrix, pitch_config_used_path = load_homography_matrix(project_paths, root_project_paths)
         if homography_matrix is None:
             print_info("pitch_configがないため、メートル単位のワープ防止ゲートは無効です。")
+        sam_mask_provider = None
+        if args.use_sam_mask:
+            if not args.sam_checkpoint:
+                raise AppError(
+                    "--use-sam-mask を使う場合は --sam-checkpoint を指定してください。\n"
+                    "checkpointはリポジトリに含めず、各自でダウンロードしてください。"
+                )
+            from src.core.sam_mask import SamMaskProvider
+
+            sam_mask_provider = SamMaskProvider(
+                checkpoint=args.sam_checkpoint,
+                model_type=args.sam_model_type,
+                device=args.device,
+                cache_dir=args.sam_cache_dir,
+                frame_step=args.sam_frame_step,
+                only_low_confidence=args.sam_only_low_confidence,
+                min_mask_quality=args.sam_min_mask_quality,
+            )
+            sam_mask_provider.setup()
+            print_info(f"SAM maskを有効化しました: model={args.sam_model_type} cache={args.sam_cache_dir}")
+        if target_profile_override is not None:
+            if target_profile_override.get("initial_frame") is None or not target_profile_override.get("initial_bbox"):
+                raise AppError("指定されたtarget_profile.jsonには initial_frame / initial_bbox が必要です。")
+            args.start_frame = int(target_profile_override["initial_frame"])
+            print_info(f"既存target_profileを使用します: {target_profile_source_path}")
+            print_info(f"ROI選択をスキップし、initial_frame={args.start_frame} / initial_bboxを使用します。")
         reader.seek(args.start_frame)
         ok, first_frame = reader.read()
         if not ok:
             raise AppError("開始フレームを読み込めませんでした。--start-frame を確認してください。")
 
         selection_frame = first_frame.copy()
-        roi = select_target_roi(first_frame)
+        if target_profile_override is not None:
+            roi = bbox_to_roi_xywh(target_profile_override["initial_bbox"])
+        else:
+            roi = select_target_roi(first_frame)
         if args.save_debug_frames and debug_frames_dir is not None:
             cv2.imwrite(str(debug_frames_dir / f"target_selection_frame_{args.start_frame:06d}.jpg"), selection_frame)
 
@@ -294,6 +382,10 @@ def run(args: argparse.Namespace) -> None:
             strict_target_lock=args.strict_target_lock,
             min_target_score=args.min_target_score,
             homography_matrix=homography_matrix,
+            sam_mask_provider=sam_mask_provider,
+            sam_weight=args.sam_weight if args.use_sam_mask else 0.0,
+            sam_min_person_ratio=args.sam_min_person_ratio,
+            sam_score_mode=args.sam_score_mode if args.use_sam_mask else "off",
         )
         writer = VideoWriter(args.output, info.fps, info.width, info.height)
 
@@ -308,7 +400,13 @@ def run(args: argparse.Namespace) -> None:
             nonlocal lost_debug_saved, score_debug_saved
             detections = detector.track_frame(frame)
             if initialize:
-                detection = tracker.initialize(frame, frame_index, detections, roi)
+                detection = tracker.initialize(
+                    frame,
+                    frame_index,
+                    detections,
+                    roi,
+                    target_profile_override=target_profile_override,
+                )
                 selected_candidate = next(
                     (
                         candidate
@@ -402,10 +500,29 @@ def run(args: argparse.Namespace) -> None:
         track_df["imgsz"] = int(args.imgsz)
         track_df["conf_threshold"] = float(args.conf)
         track_df["iou_threshold"] = float(args.iou)
+        track_df["sam_score_mode"] = str(args.sam_score_mode if args.use_sam_mask else "off")
+        track_df["sam_weight"] = float(args.sam_weight if args.use_sam_mask else 0.0)
+        track_df["sam_min_person_ratio"] = float(args.sam_min_person_ratio)
+        track_df["sam_min_mask_quality"] = float(args.sam_min_mask_quality)
+        track_df["sam_effect_enabled"] = bool(args.use_sam_mask and args.sam_score_mode != "off" and args.sam_weight > 0.0)
+        track_df["target_profile_source"] = str(target_profile_source_path) if target_profile_source_path is not None else str(Path(args.target_profile))
+        track_df = add_mask_analytics_columns(track_df)
         ensure_parent_dir(args.csv)
         track_df.to_csv(args.csv, index=False, encoding="utf-8-sig")
+        sam_assisted_csv = None
+        if args.use_sam_mask:
+            sam_assisted_csv = Path(args.csv).with_name("tracks_sam_assisted.csv")
+            track_df.to_csv(sam_assisted_csv, index=False, encoding="utf-8-sig")
 
         all_tracks_df = pd.DataFrame(all_track_rows)
+        if not all_tracks_df.empty:
+            all_tracks_df["sam_score_mode"] = str(args.sam_score_mode if args.use_sam_mask else "off")
+            all_tracks_df["sam_weight"] = float(args.sam_weight if args.use_sam_mask else 0.0)
+            all_tracks_df["sam_min_person_ratio"] = float(args.sam_min_person_ratio)
+            all_tracks_df["sam_min_mask_quality"] = float(args.sam_min_mask_quality)
+            all_tracks_df["sam_effect_enabled"] = bool(args.use_sam_mask and args.sam_score_mode != "off" and args.sam_weight > 0.0)
+            all_tracks_df["target_profile_source"] = str(target_profile_source_path) if target_profile_source_path is not None else str(Path(args.target_profile))
+            all_tracks_df = add_mask_analytics_columns(all_tracks_df)
         ensure_parent_dir(args.all_tracks_csv)
         all_tracks_df.to_csv(args.all_tracks_csv, index=False, encoding="utf-8-sig")
 
@@ -422,10 +539,12 @@ def run(args: argparse.Namespace) -> None:
             "video": str(info.path),
             "output_video": str(Path(args.output)),
             "track_csv": str(Path(args.csv)),
+            "sam_assisted_csv": str(sam_assisted_csv) if sam_assisted_csv is not None else None,
             "all_tracks_csv": str(Path(args.all_tracks_csv)),
             "lost_frames_csv": str(Path(args.lost_csv)),
             "trajectory_png": str(Path(args.trajectory)),
             "target_profile_json": str(Path(args.target_profile)),
+            "target_profile_source": str(target_profile_source_path) if target_profile_source_path is not None else str(Path(args.target_profile)),
             "fps": info.fps,
             "frame_width": info.width,
             "frame_height": info.height,
@@ -457,6 +576,16 @@ def run(args: argparse.Namespace) -> None:
             "pitch_config_used": str(pitch_config_used_path) if pitch_config_used_path is not None else None,
             "debug_lost_frames_saved": lost_debug_saved,
             "debug_score_frames_saved": score_debug_saved,
+            "use_sam_mask": bool(args.use_sam_mask),
+            "sam_checkpoint": str(args.sam_checkpoint) if args.sam_checkpoint else None,
+            "sam_model_type": str(args.sam_model_type) if args.use_sam_mask else None,
+            "sam_cache_dir": str(args.sam_cache_dir) if args.use_sam_mask else None,
+            "sam_frame_step": int(args.sam_frame_step),
+            "sam_only_low_confidence": bool(args.sam_only_low_confidence),
+            "sam_min_mask_quality": float(args.sam_min_mask_quality),
+            "sam_weight": float(args.sam_weight),
+            "sam_min_person_ratio": float(args.sam_min_person_ratio),
+            "sam_score_mode": str(args.sam_score_mode if args.use_sam_mask else "off"),
         }
         save_json(args.log, log)
         if project is not None and project_dir is not None and project_paths is not None:
@@ -466,6 +595,7 @@ def run(args: argparse.Namespace) -> None:
                 "initial_track_id": int(initial_track_id) if initial_track_id is not None else None,
                 "final_track_id": int(tracker.target_track_id) if tracker.target_track_id is not None else None,
                 "profile_path": path_for_project_json(project_dir, project_paths["target_profile_json"]),
+                "profile_source": path_for_project_json(project_dir, target_profile_source_path) if target_profile_source_path is not None else path_for_project_json(project_dir, project_paths["target_profile_json"]),
                 "target_team": str(args.target_team),
             }
             tracking_data = {
@@ -490,15 +620,26 @@ def run(args: argparse.Namespace) -> None:
                 "max_pixel_jump": float(args.max_pixel_jump),
                 "max_meter_jump": float(args.max_meter_jump) if homography_matrix is not None else None,
                 "meter_gate_enabled": homography_matrix is not None,
+                "use_sam_mask": bool(args.use_sam_mask),
+                "sam_model_type": str(args.sam_model_type) if args.use_sam_mask else None,
+                "sam_cache_dir": path_for_project_json(project_dir, args.sam_cache_dir) if args.use_sam_mask else None,
+                "sam_frame_step": int(args.sam_frame_step),
+                "sam_only_low_confidence": bool(args.sam_only_low_confidence),
+                "sam_min_mask_quality": float(args.sam_min_mask_quality),
+                "sam_weight": float(args.sam_weight),
+                "sam_min_person_ratio": float(args.sam_min_person_ratio),
+                "sam_score_mode": str(args.sam_score_mode if args.use_sam_mask else "off"),
             }
             cache_paths = {
                 "tracks_raw_csv": path_for_project_json(project_dir, project_paths["tracks_raw_csv"]),
                 "all_tracks_csv": path_for_project_json(project_dir, project_paths["all_tracks_csv"]),
                 "tracks_corrected_csv": path_for_project_json(project_dir, project_paths["tracks_corrected_csv"]),
+                "tracks_sam_assisted_csv": path_for_project_json(project_dir, sam_assisted_csv) if sam_assisted_csv is not None else None,
                 "lost_frames_csv": path_for_project_json(project_dir, project_paths["lost_frames_csv"]),
                 "track_log_json": path_for_project_json(project_dir, project_paths["track_log_json"]),
                 "target_profile_json": path_for_project_json(project_dir, project_paths["target_profile_json"]),
                 "pitch_config_json": path_for_project_json(project_dir, project_paths["pitch_config_json"]),
+                "sam_masks_dir": path_for_project_json(project_dir, args.sam_cache_dir) if args.use_sam_mask else None,
             }
             output_paths = {
                 "result_video": path_for_project_json(project_dir, project_paths["result_video"]),
@@ -519,6 +660,17 @@ def run(args: argparse.Namespace) -> None:
                 "referee_filter": bool(args.referee_filter_enabled),
                 "team_filter": bool(args.team_filter_enabled),
                 "pitch_config_used": str(pitch_config_used_path) if pitch_config_used_path is not None else None,
+                "use_sam_mask": bool(args.use_sam_mask),
+                "sam_checkpoint": str(args.sam_checkpoint) if args.sam_checkpoint else None,
+                "sam_model_type": str(args.sam_model_type) if args.use_sam_mask else None,
+                "sam_cache_dir": path_for_project_json(project_dir, args.sam_cache_dir) if args.use_sam_mask else None,
+                "sam_frame_step": int(args.sam_frame_step),
+                "sam_only_low_confidence": bool(args.sam_only_low_confidence),
+                "sam_min_mask_quality": float(args.sam_min_mask_quality),
+                "sam_weight": float(args.sam_weight),
+                "sam_min_person_ratio": float(args.sam_min_person_ratio),
+                "sam_score_mode": str(args.sam_score_mode if args.use_sam_mask else "off"),
+                "target_profile_source": path_for_project_json(project_dir, target_profile_source_path) if target_profile_source_path is not None else path_for_project_json(project_dir, project_paths["target_profile_json"]),
                 "cache_paths": cache_paths,
                 "output_paths": output_paths,
                 "tracking": tracking_data,

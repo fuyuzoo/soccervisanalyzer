@@ -384,13 +384,16 @@ class MainWindow(QMainWindow):
         self.analysis_run_combo.currentIndexChanged.connect(self.refresh_state)
         self.run_analysis_button = QPushButton("分析実行")
         self.run_comparison_button = QPushButton("比較レポート生成")
+        self.run_analysis_report_button = QPushButton("分析レポート生成")
         self.run_analysis_button.clicked.connect(self.run_analysis)
         self.run_comparison_button.clicked.connect(self.run_comparison)
+        self.run_analysis_report_button.clicked.connect(self.run_analysis_report)
         action_layout.addWidget(QLabel("Project"))
         action_layout.addWidget(self.analysis_project_label, 1)
         action_layout.addWidget(QLabel("Run"))
         action_layout.addWidget(self.analysis_run_combo)
         action_layout.addWidget(self.run_comparison_button)
+        action_layout.addWidget(self.run_analysis_report_button)
         action_layout.addWidget(self.run_analysis_button)
 
         interpolation_box = QGroupBox("Lost補間")
@@ -500,6 +503,14 @@ class MainWindow(QMainWindow):
             "average_speed_km_h": SummaryCard("average_speed_km_h", "km/h"),
             "lost_frame_count": SummaryCard("lost_frame_count"),
             "total_processed_frames": SummaryCard("total_processed_frames"),
+            "team_a_count": SummaryCard("TEAM_A"),
+            "team_b_count": SummaryCard("TEAM_B"),
+            "team_unknown_count": SummaryCard("TEAM unknown"),
+            "referee_count": SummaryCard("REFEREE"),
+            "role_unknown_count": SummaryCard("role unknown"),
+            "sam_usage_rate": SummaryCard("SAM usage"),
+            "average_mask_quality_score": SummaryCard("avg mask quality"),
+            "average_mask_person_ratio": SummaryCard("avg person ratio"),
         }
         self.comparison_cards = {
             "raw_total_frames": SummaryCard("raw frames"),
@@ -537,6 +548,9 @@ class MainWindow(QMainWindow):
                 ("summary_json", "summary.json"),
                 ("track_log_json", "track_log.json"),
                 ("track_comparison_report_json", "track_comparison_report.json"),
+                ("analysis_report_json", "analysis_report.json"),
+                ("team_classification_report_json", "team_classification_report.json"),
+                ("role_classification_report_json", "role_classification_report.json"),
                 ("clips_manifest_json", "clips_manifest.json"),
                 ("pitch_calibration_overlay_png", "pitch_calibration_overlay.png"),
                 ("pitch_warp_preview_png", "pitch_warp_preview.png"),
@@ -780,6 +794,20 @@ class MainWindow(QMainWindow):
         command = python_script_command(
             self.python_executable,
             "compare_tracks.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_analysis_report(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "generate_analysis_report.py",
             "--project",
             str(self.current_project_dir),
         )
@@ -1295,7 +1323,29 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "clips_manifest.json",
             missing_ok=True,
         )
+        analysis_report_json = self._read_json_safely(
+            paths["analysis_report_json"],
+            "analysis_report.json",
+            missing_ok=True,
+        )
+        team_report_json = self._read_json_safely(
+            paths["team_classification_report_json"],
+            "team_classification_report.json",
+            missing_ok=True,
+        )
+        role_report_json = self._read_json_safely(
+            paths["role_classification_report_json"],
+            "role_classification_report.json",
+            missing_ok=True,
+        )
         tracking_json = project_json.get("tracking", {}) if isinstance(project_json.get("tracking"), dict) else {}
+        sam_summary = analysis_report_json.get("sam_summary", {}) if isinstance(analysis_report_json, dict) else {}
+        team_summary = analysis_report_json.get("team_summary", {}) if isinstance(analysis_report_json, dict) else {}
+        role_summary = analysis_report_json.get("role_summary", {}) if isinstance(analysis_report_json, dict) else {}
+        if not team_summary:
+            team_summary = team_report_json
+        if not role_summary:
+            role_summary = role_report_json
 
         card_values = {
             "tracking_success_rate": self._pick_value(
@@ -1314,6 +1364,14 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                 tracking_json,
                 fallback_key="processed_frames",
             ),
+            "team_a_count": team_summary.get("team_a_count"),
+            "team_b_count": team_summary.get("team_b_count"),
+            "team_unknown_count": team_summary.get("unknown_count"),
+            "referee_count": role_summary.get("referee_count"),
+            "role_unknown_count": role_summary.get("unknown_count"),
+            "sam_usage_rate": sam_summary.get("sam_usage_rate"),
+            "average_mask_quality_score": sam_summary.get("average_mask_quality_score"),
+            "average_mask_person_ratio": sam_summary.get("average_mask_person_ratio"),
         }
         for key, card in self.result_cards.items():
             card.set_value(card_values.get(key))
@@ -1352,6 +1410,13 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                 "track_comparison_report_json": "あり"
                 if paths["track_comparison_report_json"].exists()
                 else "未生成",
+                "analysis_report_json": "あり" if paths["analysis_report_json"].exists() else "未生成",
+                "team_classification_report_json": "あり"
+                if paths["team_classification_report_json"].exists()
+                else "未生成",
+                "role_classification_report_json": "あり"
+                if paths["role_classification_report_json"].exists()
+                else "未生成",
                 "clips_manifest_json": "あり" if paths["clips_manifest_json"].exists() else "未生成",
                 "pitch_calibration_overlay_png": "あり"
                 if paths["pitch_calibration_overlay_png"].exists()
@@ -1372,6 +1437,11 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "interpolation_log_json",
             "track_log_json",
             "track_comparison_report_json",
+            "analysis_report_json",
+            "analysis_report_md",
+            "team_classification_report_json",
+            "role_classification_report_json",
+            "mask_analytics_csv",
             "clips_manifest_json",
             "target_profile_json",
             "pitch_config_json",
@@ -1516,6 +1586,7 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             self.clear_calibration_points_button,
             self.run_interpolation_button,
             self.run_comparison_button,
+            self.run_analysis_report_button,
             self.run_clips_button,
             self.run_analysis_button,
             self.environment_run_button,

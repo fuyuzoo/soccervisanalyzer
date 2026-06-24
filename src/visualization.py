@@ -91,6 +91,10 @@ def draw_candidate_debug_overlay(
     for candidate in candidates:
         det = candidate.detection
         x1, y1, x2, y2 = [int(v) for v in det.bbox]
+        if candidate.sam_mask is not None and candidate.mask_available:
+            overlay = frame.copy()
+            overlay[candidate.sam_mask.astype(bool)] = (0, 180, 255)
+            frame[:] = cv2.addWeighted(overlay, 0.28, frame, 0.72, 0)
         is_target = (
             det.track_id == target_track_id
             and not candidate.excluded_by_referee_filter
@@ -98,6 +102,16 @@ def draw_candidate_debug_overlay(
             and not candidate.excluded_by_gate
             and not target_lost
         )
+        team_display = (candidate.masked_team_label or candidate.team_label or "unknown").upper()
+        role_display = (candidate.masked_role_label or candidate.role_label or "unknown").upper()
+        if team_display not in {"TEAM_A", "TEAM_B"}:
+            team_display = "UNKNOWN"
+        if role_display == "REFEREE":
+            role_token = "REFEREE"
+        elif role_display == "PLAYER":
+            role_token = "PLAYER"
+        else:
+            role_token = "UNKNOWN"
         if candidate.role_label == "referee":
             color = (255, 80, 255)
             label = "REFEREE"
@@ -114,8 +128,27 @@ def draw_candidate_debug_overlay(
         if candidate.excluded_by_gate:
             label += " gate_excluded"
         label += f" id={det.track_id} score={candidate.target_score:.2f}"
+        label += f" {team_display} {role_token}"
         label += f" team={candidate.team_label} role={candidate.role_label}"
         label += " gate_pass" if candidate.gate_pass else " gate_fail"
+        if candidate.mask_quality_score is not None:
+            label += f" mask_quality={candidate.mask_quality_score:.2f}"
+        if candidate.mask_person_ratio is not None:
+            label += f" person_ratio={candidate.mask_person_ratio:.2f}"
+        if candidate.sam_used:
+            label += " SAM_USED"
+            if candidate.masked_color_similarity is not None:
+                label += f" mcolor={candidate.masked_color_similarity:.2f}"
+            if candidate.mask_quality_score is not None:
+                label += f" mq={candidate.mask_quality_score:.2f}"
+            if candidate.mask_person_ratio is not None:
+                label += f" mr={candidate.mask_person_ratio:.2f}"
+            if candidate.masked_team_label:
+                label += f" mteam={candidate.masked_team_label}"
+            if candidate.masked_role_label:
+                label += f" mrole={candidate.masked_role_label}"
+        else:
+            label += " SAM_NOT_USED"
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.putText(
             frame,

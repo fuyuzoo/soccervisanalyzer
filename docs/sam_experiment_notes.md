@@ -64,6 +64,44 @@ python experiment_sam_mask.py --project projects/test-001 --run-name botsort_str
 - `cache/sam_mask_features.csv`
 - `cache/sam_mask_report.json`
 
+## Phase 2: run_tracker統合
+
+`feature/sam-mask-experiment` では、`run_tracker.py --use-sam-mask` でSAM1 mask特徴をtarget_scoreに反映できる。
+
+```powershell
+python run_tracker.py --project projects/test-001 --run-name sam_mask_test --tracker botsort.yaml --imgsz 1280 --strict-target-lock --use-sam-mask --sam-checkpoint checkpoints/sam_vit_b_01ec64.pth --sam-model-type vit_b --max-frames 300
+```
+
+設計:
+
+- SAMはoptional依存のまま。`--use-sam-mask` がない通常runでは読み込まない。
+- mask cacheは `cache/sam_masks/` または `runs/<run-name>/cache/sam_masks/` にnpz保存する。
+- `target_profile.json` には初期対象のmask特徴を追加する。
+- `team_classifier` と `role_classifier` はmask特徴があれば人物mask内色を優先する。
+- `target_score` は位置ゲートとstrict target lockを最優先し、SAM色特徴だけで遠方の別人へ飛ばないようにする。
+- 現時点ではSAM特徴は追跡判断に使わない。`--sam-score-mode off` をデフォルトとし、target_score本体と候補選択はSAMなしロジックに合わせる。
+- `--sam-score-mode weak` では、SAM特徴を主信号ではなく補助信号として扱う。`--sam-weight` は `0.05` から試し、信頼できるmaskのときだけ従来スコアを小さく上振れさせる。
+- `--sam-score-mode normal` は分類も含めた実験用で、lost増加リスクがあるため比較run以外では使わない。
+- `mask_person_ratio` が `--sam-min-person-ratio` 未満の場合、SAM特徴は分類/スコアに使わずbboxベースへフォールバックする。
+
+追加CSV列:
+
+- `mask_available`
+- `mask_person_ratio`
+- `mask_quality_score`
+- `masked_color_similarity`
+- `masked_team_label`
+- `masked_role_label`
+- `masked_role_score`
+- `sam_model_type`
+- `sam_used`
+
+比較:
+
+```powershell
+python compare_sam_results.py --project projects/test-001 --run-name sam_mask_test
+```
+
 ## 評価観点
 
 - `mask_available` が十分な割合でtrueになるか

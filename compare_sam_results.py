@@ -25,7 +25,7 @@ SAM_TRACK_FILENAMES = [
     "tracks_sam_interpolated.csv",
     "tracks_sam.csv",
 ]
-LOWER_IS_BETTER = {"lost_frame_count", "lost_ratio", "interpolated_frame_count"}
+LOWER_IS_BETTER = {"lost_frame_count", "lost_ratio", "interpolated_frame_count", "processing_time_sec"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,6 +68,24 @@ def numeric_max(df: pd.DataFrame, candidates: list[str]) -> float | None:
     return None
 
 
+def first_text_value(df: pd.DataFrame, candidates: list[str]) -> str | None:
+    for column in candidates:
+        if column in df:
+            values = df[column].dropna().astype(str)
+            if not values.empty:
+                return str(values.iloc[0])
+    return None
+
+
+def first_numeric_value(df: pd.DataFrame, candidates: list[str]) -> float | None:
+    for column in candidates:
+        if column in df:
+            values = pd.to_numeric(df[column], errors="coerce").dropna()
+            if not values.empty:
+                return float(values.iloc[0])
+    return None
+
+
 def load_track_csv(path: Path, label: str) -> pd.DataFrame:
     if not path.exists():
         raise AppError(f"{label} が見つかりません: {path}")
@@ -100,9 +118,17 @@ def choose_baseline_csv(paths: dict[str, Path], fallback_paths: dict[str, Path] 
         if not explicit.exists():
             raise AppError(f"指定されたSAMなしCSVが見つかりません: {explicit}")
         return explicit
-    candidates = [paths["tracks_corrected_csv"], paths["tracks_interpolated_csv"], paths["tracks_raw_csv"]]
     if fallback_paths is not None:
-        candidates.extend([fallback_paths["tracks_corrected_csv"], fallback_paths["tracks_interpolated_csv"], fallback_paths["tracks_raw_csv"]])
+        candidates = [
+            fallback_paths["tracks_corrected_csv"],
+            fallback_paths["tracks_interpolated_csv"],
+            fallback_paths["tracks_raw_csv"],
+            paths["tracks_corrected_csv"],
+            paths["tracks_interpolated_csv"],
+            paths["tracks_raw_csv"],
+        ]
+    else:
+        candidates = [paths["tracks_corrected_csv"], paths["tracks_interpolated_csv"], paths["tracks_raw_csv"]]
     selected = first_existing(candidates)
     if selected is None:
         raise AppError(
@@ -178,6 +204,15 @@ def summarize_track(name: str, path: Path, df: pd.DataFrame, sam_features: pd.Da
     masked_similarity = numeric_mean(df, ["average_masked_color_similarity", "masked_color_similarity", "mask_color_similarity", "sam_masked_color_similarity"])
     if masked_similarity is None and sam_features is not None:
         masked_similarity = numeric_mean(sam_features, ["average_masked_color_similarity", "masked_color_similarity", "mask_color_similarity", "sam_masked_color_similarity"])
+    mask_quality = numeric_mean(df, ["mask_quality_score", "average_mask_quality_score"])
+    if mask_quality is None and sam_features is not None:
+        mask_quality = numeric_mean(sam_features, ["mask_quality_score", "average_mask_quality_score"])
+    mask_ratio = numeric_mean(df, ["mask_person_ratio", "average_mask_person_ratio"])
+    if mask_ratio is None and sam_features is not None:
+        mask_ratio = numeric_mean(sam_features, ["mask_person_ratio", "average_mask_person_ratio"])
+    sam_detection_count = int(as_bool_series(df.get("sam_used"), df.index).sum())
+    if sam_features is not None and "mask_available" in sam_features:
+        sam_detection_count = max(sam_detection_count, int(as_bool_series(sam_features.get("mask_available"), sam_features.index).sum()))
 
     return {
         "name": name,
@@ -190,9 +225,18 @@ def summarize_track(name: str, path: Path, df: pd.DataFrame, sam_features: pd.Da
         "average_target_score": numeric_mean(df, ["target_score"]),
         "average_color_similarity": numeric_mean(df, ["color_similarity"]),
         "average_masked_color_similarity": masked_similarity,
+        "average_mask_quality_score": mask_quality,
+        "average_mask_person_ratio": mask_ratio,
         "processing_time_sec": processing_time,
         "fps_processed": fps_processed,
         "sam_used_frame_count": int(sam_used.sum()),
+        "sam_used_detection_count": sam_detection_count,
+        "sam_score_mode": first_text_value(df, ["sam_score_mode"]),
+        "sam_weight": first_numeric_value(df, ["sam_weight"]),
+        "sam_min_person_ratio": first_numeric_value(df, ["sam_min_person_ratio"]),
+        "sam_min_mask_quality": first_numeric_value(df, ["sam_min_mask_quality"]),
+        "sam_effect_enabled": bool(as_bool_series(df.get("sam_effect_enabled"), df.index).any()),
+        "target_profile_source": first_text_value(df, ["target_profile_source"]),
     }
 
 
@@ -231,17 +275,76 @@ def comparison_summary(baseline: dict[str, Any], sam: dict[str, Any]) -> dict[st
         "average_target_score",
         "average_color_similarity",
         "average_masked_color_similarity",
+        "average_mask_quality_score",
+        "average_mask_person_ratio",
         "processing_time_sec",
         "fps_processed",
+        "sam_used_frame_count",
+        "sam_used_detection_count",
     ]
     deltas = {metric: compare_metric(metric, baseline, sam) for metric in metrics}
     valid_rates = [value["improvement_rate_pct"] for value in deltas.values() if value["improvement_rate_pct"] is not None]
     valid_worse = [value["worsening_rate_pct"] for value in deltas.values() if value["worsening_rate_pct"] is not None]
+    sam_score_mode = sam.get("sam_score_mode")
+    warnings = sam_degradation_warnings(deltas, sam_score_mode)
+    baseline_profile = baseline.get("target_profile_source")
+    sam_profile = sam.get("target_profile_source")
+    if baseline_profile and sam_profile and baseline_profile != sam_profile:
+        warnings.append(
+            "baselineとSAM runでtarget_profile_sourceが異なります。比較条件を揃えるため、同じ --target-profile を指定してください。"
+        )
+    recommendations = sam_recommendations(warnings)
     return {
         "metrics": deltas,
+        "sam_score_mode": sam_score_mode,
+        "sam_weight": sam.get("sam_weight"),
+        "sam_min_person_ratio": sam.get("sam_min_person_ratio"),
+        "sam_min_mask_quality": sam.get("sam_min_mask_quality"),
+        "sam_effect_enabled": sam.get("sam_effect_enabled"),
+        "baseline_target_profile_source": baseline_profile,
+        "sam_target_profile_source": sam_profile,
         "average_improvement_rate_pct": float(np.mean(valid_rates)) if valid_rates else None,
         "average_worsening_rate_pct": float(np.mean(valid_worse)) if valid_worse else None,
+        "sam_degradation_warning": bool(warnings),
+        "warnings": warnings,
+        "recommendations": recommendations,
     }
+
+
+def sam_degradation_warnings(deltas: dict[str, dict[str, Any]], sam_score_mode: str | None = None) -> list[str]:
+    warnings: list[str] = []
+    success = deltas.get("tracking_success_rate", {})
+    lost = deltas.get("lost_frame_count", {})
+    lost_ratio = deltas.get("lost_ratio", {})
+    if success.get("delta") is not None and float(success["delta"]) < -0.005:
+        if sam_score_mode == "off":
+            warnings.append(
+                "sam_score_mode=off なのにtracking_success_rateが低下しています。SAM以外の設定差、入力CSVの対応、または実行条件の違いを確認してください。"
+            )
+        else:
+            warnings.append(
+                "SAMありrunでtracking_success_rateが低下しています。--sam-score-mode off に戻すか、--sam-weightを下げ、--sam-min-person-ratioを上げてください。"
+            )
+    if lost.get("delta") is not None and float(lost["delta"]) > 0:
+        warnings.append(
+            "SAMありrunでlost_frame_countが増えています。SAM特徴が強すぎる可能性があります。まず --sam-score-mode off に戻してください。"
+        )
+    if lost_ratio.get("delta") is not None and float(lost_ratio["delta"]) > 0.01:
+        warnings.append(
+            "SAMありrunでlost_ratioが悪化しています。mask_person_ratioが低い候補を使わないよう --sam-min-person-ratio を上げてください。"
+        )
+    return warnings
+
+
+def sam_recommendations(warnings: list[str]) -> list[str]:
+    if not warnings:
+        return []
+    return [
+        "--sam-score-mode off でSAMを診断専用に戻す",
+        "--sam-weight 0.05 から再検証する",
+        "--sam-min-person-ratio を 0.50 以上へ上げる",
+        "--sam-only-low-confidence を試し、低confidence候補だけSAMを使う",
+    ]
 
 
 def axis_values(df: pd.DataFrame) -> pd.Series:
@@ -382,6 +485,8 @@ def main() -> int:
         lost_delta = report.get("summary", {}).get("metrics", {}).get("lost_frame_count", {}).get("delta")
         print_info(f"tracking_success_rate差分: {success_delta}")
         print_info(f"lost_frame_count差分: {lost_delta}")
+        for warning in report.get("summary", {}).get("warnings", []):
+            print_info(f"SAM警告: {warning}")
         return 0
     except AppError as exc:
         print_error(str(exc))
