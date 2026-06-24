@@ -500,6 +500,21 @@ python generate_clips.py --project projects/match_001 --run-name botsort_strict
 python generate_analysis_report.py --project projects/match_001 --run-name botsort_strict
 ```
 
+分析結果を信用する前に、妥当性チェックを実行してください。
+
+```powershell
+python validate_analysis.py --project projects/match_001 --run-name botsort_strict
+```
+
+`validate_analysis.py` は `track_analyzed.csv`, `summary.json`, `zone_statistics.json`, `position_estimation.json`, `sprint_report.json`, `activity_report.json`, `pitch_config.json` を読み、距離・速度・ピッチ範囲外座標・ゾーン滞在時間・スプリント過多・lost率・キャリブレーション品質を検査します。
+
+出力:
+
+- `outputs/validation_report.json`
+- `outputs/validation_report.md`
+
+`overall_status` が `warning` または `error` の場合は、距離・速度・ポジション推定をそのまま解釈せず、`speed_graph.png`, `pitch_warp_preview.png`, `track_analyzed.csv` の外れ値、lost率を確認してください。特に `calibration_quality` が `bad` の場合、ゾーン・距離・速度は参考値として扱ってください。
+
 ### 4. ピッチキャリブレーション
 
 プロジェクト方式:
@@ -640,6 +655,11 @@ python generate_clips.py --project projects/match_001 --pre-sec 3 --post-sec 3
 - `projects/<name>/outputs/role_classification_report.json`: レフリー/選手分類サマリー
 - `projects/<name>/outputs/analysis_report.json`: tracking/interpolation/team/role/SAM/position/zone/sprint/activityの統合レポート
 - `projects/<name>/outputs/analysis_report.md`: 人が読みやすいMarkdown版レポート
+
+`validate_analysis.py`:
+
+- `projects/<name>/outputs/validation_report.json`: 分析結果の妥当性チェック結果
+- `projects/<name>/outputs/validation_report.md`: 人が読みやすいMarkdown版の検証レポート
 
 `generate_clips.py`:
 
@@ -794,3 +814,14 @@ python analyze_track.py --csv data/output/dummy_track.csv --pitch-config config/
 - [Ultralytics YOLO Tracking](https://docs.ultralytics.com/modes/track/)
 - [PyTorch Start Locally](https://pytorch.org/get-started/locally/)
 "# soccervisanalyzer" 
+
+## Windows CMDでの文字化け対策
+
+MarkdownやJSONの日本語が `邱冗...` のように文字化けする場合は、表示前にUTF-8コードページへ切り替えてください。
+
+```cmd
+chcp 65001
+type projects\test-001\runs\sam_mask_diagnostic_same_roi\outputs\validation_report.md
+```
+
+PowerShellやVS Codeで開く場合も、文字コードはUTF-8として扱ってください。各レポート生成スクリプトはUTF-8でファイルを書き込みます。
