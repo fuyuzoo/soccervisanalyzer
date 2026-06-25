@@ -5,6 +5,16 @@ from pathlib import Path
 
 from src.analytics import analyze_track
 from src.analytics.activity import activity_report
+from src.analytics.movement import (
+    add_movement_columns,
+    calculate_fatigue_index,
+    movement_network,
+    movement_timeline,
+    position_stability,
+    summarize_movement,
+    summarize_speed_profile,
+    zone_transition_report,
+)
 from src.analytics.pitch_zones import zone_statistics
 from src.analytics.position_estimation import estimate_position
 from src.analytics.sprint_detection import detect_sprints
@@ -115,10 +125,15 @@ def main() -> int:
         try:
             from src.visualization import (
                 save_heatmap,
+                save_acceleration_graph,
+                save_activity_timeline,
+                save_direction_map,
                 save_movement_heatmap,
+                save_movement_network,
                 save_occupancy_heatmap,
                 save_pitch_trajectory,
                 save_speed_graph,
+                save_zone_transition_graph,
             )
         except ModuleNotFoundError as exc:
             raise AppError(
@@ -146,7 +161,17 @@ def main() -> int:
             fps=fps,
         )
         position_summary = estimate_position(df, pitch_width_m, pitch_height_m, attack_direction=attack_direction)
+        df["estimated_position"] = position_summary.get("estimated_position")
+        df = add_movement_columns(df, fps=fps)
         activity_summary = activity_report(df, fps=fps)
+        movement_summary = summarize_movement(df, fps=fps)
+        speed_profile = summarize_speed_profile(df, fps=fps)
+        fatigue_summary = calculate_fatigue_index(df, movement_summary, speed_profile)
+        position_stability_summary = position_stability(df, position_summary)
+        zone_transition_summary = zone_transition_report(df, fps=fps)
+        movement_network_summary = movement_network(zone_transition_summary)
+        timeline = movement_timeline(df)
+        timeline.to_csv(output_dir / "movement_timeline.csv", index=False, encoding="utf-8-sig")
         df.to_csv(output_csv, index=False, encoding="utf-8-sig")
 
         save_pitch_trajectory(df, output_dir / "pitch_trajectory.png", pitch_width_m, pitch_height_m)
@@ -154,11 +179,20 @@ def main() -> int:
         save_occupancy_heatmap(df, output_dir / "heatmap_occupancy.png", pitch_width_m, pitch_height_m)
         save_movement_heatmap(df, output_dir / "heatmap_movement.png", pitch_width_m, pitch_height_m)
         save_speed_graph(df, output_dir / "speed_graph.png")
+        save_direction_map(df, output_dir / "direction_map.png", pitch_width_m, pitch_height_m)
+        save_acceleration_graph(df, output_dir / "acceleration_graph.png")
+        save_activity_timeline(df, output_dir / "activity_timeline.png")
+        save_zone_transition_graph(zone_transition_summary, output_dir / "zone_transition.png")
+        save_movement_network(movement_network_summary, output_dir / "movement_network.png")
 
         save_json(output_dir / "zone_statistics.json", zone_summary)
         save_json(output_dir / "position_estimation.json", position_summary)
         save_json(output_dir / "sprint_report.json", sprint_summary)
         save_json(output_dir / "activity_report.json", activity_summary)
+        save_json(output_dir / "speed_profile.json", speed_profile)
+        save_json(output_dir / "movement_network.json", movement_network_summary)
+        save_json(output_dir / "position_stability.json", position_stability_summary)
+        save_json(output_dir / "zone_transition.json", zone_transition_summary)
 
         summary.update(
             {
@@ -171,6 +205,19 @@ def main() -> int:
                 "stopped_time_sec": activity_summary.get("stopped_time_sec"),
                 "most_occupied_zone": zone_summary.get("most_occupied_zone"),
                 "zone_transition_count": zone_summary.get("zone_transition_count"),
+                "average_acceleration_m_s2": movement_summary.get("average_acceleration_m_s2"),
+                "peak_acceleration_m_s2": movement_summary.get("peak_acceleration_m_s2"),
+                "peak_deceleration_m_s2": movement_summary.get("peak_deceleration_m_s2"),
+                "direction_change_count": movement_summary.get("direction_change_count"),
+                "sharp_turn_count": movement_summary.get("sharp_turn_count"),
+                "stop_count": movement_summary.get("stop_count"),
+                "fatigue_index": fatigue_summary.get("fatigue_index"),
+                "fatigue_components": fatigue_summary.get("components"),
+                "position_stability": position_stability_summary.get("role_stability"),
+                "peak_sprint_km_h": speed_profile.get("max_speed_km_h"),
+                "direction_change_angle_bins": movement_summary.get("direction_change_angle_bins"),
+                "activity_counts": movement_summary.get("activity_counts"),
+                "activity_time_sec": movement_summary.get("activity_time_sec"),
             }
         )
         summary_path = output_dir / "summary.json"
@@ -192,6 +239,16 @@ def main() -> int:
                 "position_estimation_json": path_for_project_json(project_dir, output_dir / "position_estimation.json"),
                 "sprint_report_json": path_for_project_json(project_dir, output_dir / "sprint_report.json"),
                 "activity_report_json": path_for_project_json(project_dir, output_dir / "activity_report.json"),
+                "movement_timeline_csv": path_for_project_json(project_dir, output_dir / "movement_timeline.csv"),
+                "speed_profile_json": path_for_project_json(project_dir, output_dir / "speed_profile.json"),
+                "movement_network_json": path_for_project_json(project_dir, output_dir / "movement_network.json"),
+                "position_stability_json": path_for_project_json(project_dir, output_dir / "position_stability.json"),
+                "zone_transition_json": path_for_project_json(project_dir, output_dir / "zone_transition.json"),
+                "direction_map_png": path_for_project_json(project_dir, output_dir / "direction_map.png"),
+                "activity_timeline_png": path_for_project_json(project_dir, output_dir / "activity_timeline.png"),
+                "movement_network_png": path_for_project_json(project_dir, output_dir / "movement_network.png"),
+                "acceleration_graph_png": path_for_project_json(project_dir, output_dir / "acceleration_graph.png"),
+                "zone_transition_png": path_for_project_json(project_dir, output_dir / "zone_transition.png"),
             }
             analysis = {
                 "updated_at": utc_now_iso(),
@@ -204,6 +261,10 @@ def main() -> int:
                 "sprint_speed_km_h": args.sprint_speed_km_h,
                 "sprint_min_duration_sec": args.sprint_min_duration_sec,
                 "attack_direction": attack_direction,
+                "movement_summary": movement_summary,
+                "speed_profile": speed_profile,
+                "fatigue": fatigue_summary,
+                "position_stability": position_stability_summary,
             }
             if args.run_name:
                 update_project_run(
@@ -234,6 +295,15 @@ def main() -> int:
         print_info(f"position estimation: {output_dir / 'position_estimation.json'}")
         print_info(f"sprint report: {output_dir / 'sprint_report.json'}")
         print_info(f"activity report: {output_dir / 'activity_report.json'}")
+        print_info(f"movement timeline: {output_dir / 'movement_timeline.csv'}")
+        print_info(f"speed profile: {output_dir / 'speed_profile.json'}")
+        print_info(f"movement network: {output_dir / 'movement_network.json'}")
+        print_info(f"position stability: {output_dir / 'position_stability.json'}")
+        print_info(f"zone transition: {output_dir / 'zone_transition.json'}")
+        print_info(f"direction map: {output_dir / 'direction_map.png'}")
+        print_info(f"acceleration graph: {output_dir / 'acceleration_graph.png'}")
+        print_info(f"activity timeline: {output_dir / 'activity_timeline.png'}")
+        print_info(f"movement network image: {output_dir / 'movement_network.png'}")
         print_info(f"lost抽出CSV: {output_dir / 'lost_frames.csv'}")
         print_info(f"総移動距離: {summary['total_distance_m']:.1f} m")
         return 0

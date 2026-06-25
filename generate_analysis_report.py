@@ -171,6 +171,47 @@ def write_markdown(path: Path, report: dict[str, Any]) -> None:
     lines.extend(["", "## Activity Summary"])
     for key, value in report.get("activity_summary", {}).items():
         lines.append(f"- {key}: {value}")
+    lines.extend(["", "## Movement Summary"])
+    movement_summary = report.get("movement_summary", {})
+    for key in [
+        "average_acceleration_m_s2",
+        "peak_acceleration_m_s2",
+        "peak_deceleration_m_s2",
+        "direction_change_count",
+        "sharp_turn_count",
+        "stop_count",
+        "fatigue_index",
+        "position_stability",
+    ]:
+        if key in movement_summary:
+            lines.append(f"- {key}: {movement_summary.get(key)}")
+    lines.extend(["", "## Speed Profile"])
+    for key, value in report.get("speed_profile", {}).items():
+        lines.append(f"- {key}: {value}")
+    lines.extend(["", "## Position Stability"])
+    for key, value in report.get("position_stability", {}).items():
+        lines.append(f"- {key}: {value}")
+    lines.extend(["", "## Direction Analysis"])
+    direction_bins = movement_summary.get("direction_change_angle_bins") or {}
+    if direction_bins:
+        for key, value in direction_bins.items():
+            lines.append(f"- {key}: {value}")
+    else:
+        lines.append("- direction_change_angle_bins: 未生成")
+    lines.extend(["", "## Acceleration Analysis"])
+    lines.append(f"- average_acceleration_m_s2: {movement_summary.get('average_acceleration_m_s2')}")
+    lines.append(f"- peak_acceleration_m_s2: {movement_summary.get('peak_acceleration_m_s2')}")
+    lines.append(f"- peak_deceleration_m_s2: {movement_summary.get('peak_deceleration_m_s2')}")
+    lines.extend(["", "## Transition Analysis"])
+    transition = report.get("zone_transition", {})
+    lines.append(f"- zone_transition_count: {transition.get('zone_transition_count')}")
+    for item in transition.get("top_transitions", [])[:10]:
+        lines.append(f"- {item.get('from')} -> {item.get('to')}: {item.get('count')}")
+    lines.extend(["", "## Fatigue Index"])
+    lines.append(f"- fatigue_index: {report.get('fatigue_index')}")
+    fatigue_components = movement_summary.get("fatigue_components") or {}
+    for key, value in fatigue_components.items():
+        lines.append(f"- {key}: {value}")
     lines.extend(["", "## Recommendations"])
     for item in report["recommendations"]:
         lines.append(f"- {item}")
@@ -199,6 +240,11 @@ def run(args: argparse.Namespace) -> None:
     position = safe_json(paths["position_estimation_json"])
     sprint = safe_json(paths["sprint_report_json"])
     activity = safe_json(paths["activity_report_json"])
+    speed_profile = safe_json(paths["speed_profile_json"])
+    position_stability = safe_json(paths["position_stability_json"])
+    zone_transition = safe_json(paths["zone_transition_json"])
+    movement_network = safe_json(paths["movement_network_json"])
+    movement_timeline_available = paths["movement_timeline_csv"].exists()
     recommendations = build_recommendations(tracking, team, role, sam)
     if not zone:
         recommendations.append("ゾーン分析が未生成です。先に analyze_track.py --project ... を実行してください。")
@@ -232,6 +278,13 @@ def run(args: argparse.Namespace) -> None:
         "zone_summary": zone,
         "sprint_summary": sprint,
         "activity_summary": activity,
+        "movement_summary": safe_json(paths["summary_json"]),
+        "speed_profile": speed_profile,
+        "position_stability": position_stability,
+        "zone_transition": zone_transition,
+        "movement_network": movement_network,
+        "movement_timeline_available": movement_timeline_available,
+        "fatigue_index": safe_json(paths["summary_json"]).get("fatigue_index"),
         "recommendations": recommendations,
     }
 

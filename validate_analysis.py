@@ -124,6 +124,9 @@ def validate(
     position = safe_load_json(paths["position_estimation_json"])
     sprint = safe_load_json(paths["sprint_report_json"])
     activity = safe_load_json(paths["activity_report_json"])
+    speed_profile = safe_load_json(paths["speed_profile_json"])
+    position_stability_report = safe_load_json(paths["position_stability_json"])
+    zone_transition = safe_load_json(paths["zone_transition_json"])
     pitch_width_m, pitch_height_m, calibration_quality = load_pitch_dimensions(paths, project)
 
     duration = time_span_sec(df)
@@ -131,6 +134,8 @@ def validate(
     lost_ratio = float(lost.mean()) if len(df) else 0.0
     valid = ~lost
     speed = finite_numeric(df, "speed_km_h")
+    acceleration = finite_numeric(df, "acceleration_m_s2")
+    direction_change = finite_numeric(df, "direction_change_deg")
     distance_source = summary.get("total_distance_m")
     if distance_source is None:
         distance_source = activity.get("total_distance_m")
@@ -179,6 +184,35 @@ def validate(
         bad_speed_count,
     )
 
+
+    accel_values = acceleration.to_numpy(dtype=float)
+    bad_accel_count = int(np.isnan(accel_values).sum() + np.isinf(accel_values).sum())
+    finite_accel = acceleration.replace([np.inf, -np.inf], np.nan).dropna()
+    peak_accel = float(finite_accel.max()) if not finite_accel.empty else 0.0
+    peak_decel = float(finite_accel.min()) if not finite_accel.empty else 0.0
+    if bad_accel_count:
+        add_check(checks, "acceleration_finite", "error", "acceleration_m_s2 に NaN/inf があります。", bad_accel_count)
+    elif peak_accel > 8.0 or peak_decel < -10.0:
+        add_check(
+            checks,
+            "acceleration_range",
+            "warning",
+            "加速度または減速度が大きすぎます。速度平滑化やID飛びを確認してください。",
+            {"peak_acceleration_m_s2": peak_accel, "peak_deceleration_m_s2": peak_decel},
+        )
+    else:
+        add_check(checks, "acceleration_range", "ok", "加速度に大きな破綻は見えません。", {"peak": peak_accel, "min": peak_decel})
+
+    finite_direction = direction_change.replace([np.inf, -np.inf], np.nan)
+    bad_direction_count = int(finite_direction.isna().sum())
+    sharp_turn_rate = float((finite_direction >= 120.0).sum() / max(1, len(finite_direction.dropna())))
+    if bad_direction_count > len(df) * 0.25:
+        add_check(checks, "direction_change_missing", "warning", "方向変化の欠損が多めです。pitch座標欠損を確認してください。", bad_direction_count)
+    elif sharp_turn_rate > 0.25:
+        add_check(checks, "direction_change_rate", "warning", "120度以上の方向変化が多すぎます。座標の揺れや補間結果を確認してください。", sharp_turn_rate)
+    else:
+        add_check(checks, "direction_change_rate", "ok", "方向変化の頻度に大きな破綻は見えません。", sharp_turn_rate)
+
     x = finite_numeric(df, "pitch_x_m")
     y = finite_numeric(df, "pitch_y_m")
     pitch_valid = valid & x.notna() & y.notna()
@@ -218,6 +252,16 @@ def validate(
     else:
         add_check(checks, "zone_time_consistency", "ok", "ゾーン滞在時間の合計は解析時間と概ね一致しています。")
 
+
+    if not zone_transition:
+        add_check(checks, "zone_transition", "warning", "zone_transition.json が未生成です。analyze_track.py を再実行してください。")
+    else:
+        transition_count = int(zone_transition.get("zone_transition_count") or 0)
+        if transition_count > max(20, len(df) * 0.25):
+            add_check(checks, "zone_transition_count", "warning", "ゾーン遷移回数が多すぎます。座標揺れやゾーン境界付近のノイズを確認してください。", transition_count)
+        else:
+            add_check(checks, "zone_transition_count", "ok", "ゾーン遷移回数に大きな破綻は見えません。", transition_count)
+
     sprint_count = int(sprint.get("sprint_count") or summary.get("sprint_count") or 0)
     sprint_rate = float(sprint_count / max(duration, 1e-6))
     if duration <= 15.0 and sprint_count > 3:
@@ -252,6 +296,39 @@ def validate(
     else:
         add_check(checks, "calibration_quality", "ok", "pitch_config の品質に重大警告はありません。", calibration_quality)
 
+
+    fatigue_index = summary.get("fatigue_index")
+    if fatigue_index is None:
+        add_check(checks, "fatigue_index", "warning", "Fatigue Index が未生成です。analyze_track.py を再実行してください。")
+    elif not math_is_finite(fatigue_index) or not (0.0 <= float(fatigue_index) <= 100.0):
+        add_check(checks, "fatigue_index", "error", "Fatigue Index が0〜100の範囲外です。", fatigue_index)
+    else:
+        add_check(checks, "fatigue_index", "ok", "Fatigue Index は0〜100の範囲内です。", fatigue_index)
+
+    activity_counts = summary.get("activity_counts") or {}
+    if not activity_counts:
+        add_check(checks, "activity_counts", "warning", "Activity分類が未生成です。")
+    else:
+        idle_count = int(activity_counts.get("Idle", 0) or 0)
+        if idle_count / max(1, len(df)) > 0.80 and lost_ratio < 0.25:
+            add_check(checks, "activity_idle_rate", "warning", "Idle比率が高すぎます。速度列やpitch座標を確認してください。", idle_count)
+        else:
+            add_check(checks, "activity_distribution", "ok", "Activity割合に大きな破綻は見えません。", activity_counts)
+
+    if not paths["movement_timeline_csv"].exists():
+        add_check(checks, "movement_timeline_csv", "warning", "movement_timeline.csv が未生成です。")
+
+    if position_stability_report:
+        stability = position_stability_report.get("role_stability")
+        if stability is not None and (not math_is_finite(stability) or not 0.0 <= float(stability) <= 1.0):
+            add_check(checks, "position_stability", "error", "Position Stability が0〜1の範囲外です。", stability)
+
+    if speed_profile:
+        for rate_key in ["walking_rate", "jogging_rate", "running_rate", "sprint_rate"]:
+            value = speed_profile.get(rate_key)
+            if value is not None and (not math_is_finite(value) or not 0.0 <= float(value) <= 1.0):
+                add_check(checks, rate_key, "error", f"{rate_key} が0〜1の範囲外です。", value)
+
     if any(check["severity"] == "error" for check in checks):
         overall = "error"
         recommendations.append("error項目があるため、このrunの距離・速度・ポジション分析は再確認してください。")
@@ -281,6 +358,10 @@ def validate(
         "zone_total_time_sec": zone_time,
         "valid_time_sec": valid_time,
         "sprint_count": sprint_count,
+        "fatigue_index": summary.get("fatigue_index"),
+        "peak_acceleration_m_s2": peak_accel,
+        "peak_deceleration_m_s2": peak_decel,
+        "sharp_turn_rate": sharp_turn_rate,
         "position_estimation": {
             "estimated_position": position.get("estimated_position"),
             "original_confidence": original_position_confidence,

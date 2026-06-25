@@ -276,6 +276,153 @@ def save_speed_graph(df: pd.DataFrame, output_path: str | Path) -> None:
     plt.close()
 
 
+def save_acceleration_graph(df: pd.DataFrame, output_path: str | Path) -> None:
+    ensure_parent_dir(output_path)
+    plt.figure(figsize=(11, 4.8))
+    time = pd.to_numeric(df.get("time_sec", pd.Series(range(len(df)))), errors="coerce")
+    accel = pd.to_numeric(df.get("acceleration_m_s2", pd.Series(0.0, index=df.index)), errors="coerce").fillna(0.0)
+    plt.plot(time, accel, color="#d29922", linewidth=1.4)
+    plt.axhline(0.0, color="#8b949e", linewidth=1.0)
+    plt.xlabel("time [sec]")
+    plt.ylabel("acceleration [m/s2]")
+    plt.title("Acceleration / Deceleration")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=170)
+    plt.close()
+
+
+def save_activity_timeline(df: pd.DataFrame, output_path: str | Path) -> None:
+    ensure_parent_dir(output_path)
+    activities = df.get("movement_activity", df.get("activity", pd.Series("Idle", index=df.index))).fillna("Idle").astype(str)
+    time = pd.to_numeric(df.get("time_sec", pd.Series(range(len(df)))), errors="coerce")
+    labels = [
+        "Idle",
+        "Standing",
+        "Walking",
+        "Jogging",
+        "Running",
+        "Sprint",
+        "Acceleration",
+        "Deceleration",
+        "Sharp Turn",
+        "Back Pedal",
+        "Side Step",
+    ]
+    mapping = {label: idx for idx, label in enumerate(labels)}
+    values = activities.map(lambda item: mapping.get(item, len(labels))).astype(float)
+    plt.figure(figsize=(12, 4.8))
+    plt.scatter(time, values, c=values, cmap="tab20", s=10)
+    plt.yticks(list(mapping.values()) + [len(labels)], labels + ["Other"])
+    plt.xlabel("time [sec]")
+    plt.title("Activity Timeline")
+    plt.grid(True, axis="x", alpha=0.25)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=170)
+    plt.close()
+
+
+def save_direction_map(df: pd.DataFrame, output_path: str | Path, pitch_width_m: float, pitch_height_m: float) -> None:
+    ensure_parent_dir(output_path)
+    valid = (
+        df["pitch_x_m"].notna()
+        & df["pitch_y_m"].notna()
+        & df.get("heading_deg", pd.Series(np.nan, index=df.index)).notna()
+        & (~df["lost_flag"].astype(bool))
+    )
+    plt.figure(figsize=(11, 7))
+    _draw_pitch_base(pitch_width_m, pitch_height_m)
+    if valid.any():
+        sample = df.loc[valid].iloc[:: max(1, int(valid.sum() / 120))]
+        heading = np.deg2rad(pd.to_numeric(sample["heading_deg"], errors="coerce").fillna(0.0))
+        speed = pd.to_numeric(sample.get("speed_km_h", pd.Series(0.0, index=sample.index)), errors="coerce").fillna(0.0)
+        u = np.cos(heading)
+        v = np.sin(heading)
+        plt.quiver(
+            sample["pitch_x_m"],
+            sample["pitch_y_m"],
+            u,
+            v,
+            speed,
+            cmap="plasma",
+            angles="xy",
+            scale_units="xy",
+            scale=1.6,
+            width=0.003,
+        )
+        plt.colorbar(label="speed [km/h]")
+    plt.title("Direction Map")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=180)
+    plt.close()
+
+
+def save_zone_transition_graph(zone_report: dict, output_path: str | Path) -> None:
+    ensure_parent_dir(output_path)
+    matrix = zone_report.get("transition_matrix", {})
+    zones = list(zone_report.get("zones", []))
+    values = np.zeros((len(zones), len(zones)), dtype=float)
+    for i, src in enumerate(zones):
+        for j, dst in enumerate(zones):
+            values[i, j] = float(matrix.get(src, {}).get(dst, 0))
+    plt.figure(figsize=(9, 8))
+    if len(zones) > 0:
+        plt.imshow(values, cmap="Blues")
+        plt.xticks(range(len(zones)), zones, rotation=45, ha="right", fontsize=8)
+        plt.yticks(range(len(zones)), zones, fontsize=8)
+        for i in range(len(zones)):
+            for j in range(len(zones)):
+                if values[i, j] > 0:
+                    plt.text(j, i, int(values[i, j]), ha="center", va="center", color="#111318", fontsize=8)
+        plt.colorbar(label="transition count")
+    plt.title("Zone Transition Matrix")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=170)
+    plt.close()
+
+
+def save_movement_network(network: dict, output_path: str | Path) -> None:
+    ensure_parent_dir(output_path)
+    nodes = network.get("nodes", [])
+    edges = network.get("edges", [])
+    labels = [node.get("id") for node in nodes]
+    angles = np.linspace(0, 2 * np.pi, max(1, len(labels)), endpoint=False)
+    positions = {
+        label: (np.cos(angle), np.sin(angle))
+        for label, angle in zip(labels, angles)
+    }
+    plt.figure(figsize=(9, 9))
+    ax = plt.gca()
+    ax.set_aspect("equal")
+    for edge in edges:
+        src = edge.get("source")
+        dst = edge.get("target")
+        if src not in positions or dst not in positions:
+            continue
+        x1, y1 = positions[src]
+        x2, y2 = positions[dst]
+        weight = max(1.0, float(edge.get("weight", 1)))
+        plt.annotate(
+            "",
+            xy=(x2, y2),
+            xytext=(x1, y1),
+            arrowprops=dict(arrowstyle="->", color="#58a6ff", lw=min(6.0, 0.8 + weight * 0.35), alpha=0.65),
+        )
+    dwell_values = {node.get("id"): float(node.get("dwell_time_sec", 0.0)) for node in nodes}
+    max_dwell = max(dwell_values.values()) if dwell_values else 1.0
+    for label in labels:
+        x, y = positions[label]
+        dwell = dwell_values.get(label, 0.0)
+        size = 220 + 900 * (dwell / max(max_dwell, 1e-6))
+        plt.scatter([x], [y], s=size, color="#2ea043", edgecolor="#f0f6fc", linewidth=1.2, zorder=3)
+        plt.text(x, y, str(label).replace(" - ", "\n"), ha="center", va="center", fontsize=8, color="#f0f6fc", zorder=4)
+    plt.axis("off")
+    plt.title("Movement Network by Zone")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=170)
+    plt.close()
+
+
 def _draw_pitch_base(pitch_width_m: float, pitch_height_m: float) -> None:
     plt.xlim(0, pitch_width_m)
     plt.ylim(pitch_height_m, 0)
