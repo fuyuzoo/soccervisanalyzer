@@ -1,456 +1,613 @@
-# Soccer Player Tracker MVP
+﻿# Soccer Player Tracker / Soccer Vision Analyzer
 
-Windows 11上で、固定カメラ1台のサッカー試合映像から、ユーザーが指定した1人の選手を半自動で追跡・分析する研究開発用MVPです。
+固定カメラ1台のサッカー映像から、対象選手の追跡、選手分析、試合分析を行う研究・開発用MVPです。
 
-現時点ではプロスポーツ公式トラッキングのような精度ではなく、以下を目的にしています。
+このREADMEは、GUIを別担当者が開発する前提で、プロジェクト構造、CLI、入出力、開発時に必要な情報をまとめたハンドオフ資料です。
 
-- 対象選手のbbox追跡
-- ピッチ座標への変換
-- 距離・速度・ヒートマップ・スプリントなどの分析
-- lost区間の後処理補間
-- run単位の設定比較
-- PySide6 GUIからの操作
-- SAM人物マスクのoptional検証
+## 現在の位置づけ
 
-## 前提
-
-- Windows 11
-- Python 3.11以上
-- 入力動画はmp4想定
-- 固定カメラ1台
-- GPS、IMU、マーカー、ウェアラブルセンサーなし
-- オフライン解析
+- OS: Windows 11 想定
+- Python: 3.10以上、3.11推奨
+- 入力動画: mp4 / mov などOpenCVで読める動画
+- カメラ: 固定カメラ1台
+- 処理: オフライン解析
+- GUI: PySide6の既存MVPあり。ただし今後のGUIはCLIを呼び出す形で作り直してよい
+- SAM: 診断・マスク特徴抽出用途のみ。tracking decisionには使わない
+- 精度: 研究・実運用検証用MVP。公式トラッキング精度は目標にしない
 
 ## セットアップ
 
-PowerShellで実行します。
+PowerShellまたはCMDで実行します。
 
 ```powershell
-cd C:\Temp\soccervisanalyzer\soccer_player_tracker
+cd G:\soccervisanalyzer\soccer_player_tracker
 python -m venv .venv
 .\.venv\Scripts\activate
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-GPUを使う場合は、環境に合うPyTorchを先に入れてください。
-
-- PyTorch公式: https://pytorch.org/get-started/locally/
-
-GPU確認:
+CUDAを使う場合、CPU版PyTorchではGPU推論できません。確認してください。
 
 ```powershell
-python -c "import torch; print(torch.cuda.is_available())"
+python -c "import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NO CUDA')"
 ```
 
-CPUでも動作するようにしています。CUDAが使えない場合は `--device cpu` を指定してください。
-
-## GUI起動
+`torch-...+cpu` が出る場合はCPU版です。CUDA版PyTorchを入れ直します。
 
 ```powershell
-.\.venv\Scripts\activate
-python app.py
+python -m pip uninstall -y torch torchvision torchaudio
+python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 ```
 
-GUIは既存CLIをsubprocessで呼び出すMVPです。左サイドバーから以下を操作できます。
+環境により `cu126` が必要な場合があります。
 
-- Project: プロジェクト作成・読み込み
-- Environment: Python / CUDA / GPU / 主要ライブラリ診断
-- Tracking: 動画プレビュー、start-frame指定、追跡実行
-- Calibration: ピッチ基準点指定、品質確認
-- Analysis: Lost補間、分析、比較、クリップ生成
-- Results: 解析結果ダッシュボード、画像・レポート確認
+Windows CMDで日本語ログやMarkdownを見る場合は、必要に応じてUTF-8へ切り替えてください。
 
-GUIからCLIを実行する場合、プロジェクトルートの `.venv\Scripts\python.exe` を優先して使います。ログ欄に `使用Python: ...` が表示されます。
+```cmd
+chcp 65001
+set PYTHONUTF8=1
+set PYTHONIOENCODING=utf-8
+```
 
-## 基本ワークフロー
-
-### 1. プロジェクト作成
+PowerShellでは以下でも構いません。
 
 ```powershell
-python create_project.py --name match_001 --video data/input/match.mp4
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 ```
 
-動画をプロジェクト内へコピーしたい場合:
+## 重要な運用ルール
 
-```powershell
-python create_project.py --name match_001 --video data/input/match.mp4 --copy-video
-```
+- 本体処理はCLIを正とする
+- GUIはCLIをsubprocessで呼ぶだけでもよい
+- `project.json` を中心に1試合を管理する
+- 重い8K素材は必ず短区間runで検証してから全尺解析する
+- `tracks_raw.csv` は生データとして残す
+- 手動補正は `tracks_corrected.csv` に保存する
+- 補間結果は `tracks_interpolated.csv` に保存する
+- `analyze_track.py --project` は `tracks_corrected.csv` → `tracks_interpolated.csv` → `tracks_raw.csv` の順で読む
+- `all_tracks.csv` は全選手候補の研究用データとして使う
+- SAMは追跡判断に入れない。現時点では診断用
 
-作成される構成:
+## ディレクトリ構造
 
 ```text
-projects/match_001/
-  project.json
-  source/
+soccer_player_tracker/
+  README.md
+  requirements.txt
+  requirements-sam.txt
+  app.py
+
+  create_project.py
+  run_tracker.py
+  calibrate_pitch.py
+  analyze_track.py
+  validate_analysis.py
+  interpolate_lost.py
+  compare_tracks.py
+  generate_clips.py
+  generate_analysis_report.py
+
+  video_probe.py
+  run_8k_test_pipeline.py
+  compare_8k_runs.py
+
+  detect_ball.py
+  annotate_ball.py
+  analyze_match.py
+  validate_match_analysis.py
+  debug_possession.py
+  tune_possession_threshold.py
+
+  standardize_all_tracks.py
+  evaluate_tracking.py
+  evaluate_match_analysis.py
+  import_match_dataset.py
+  import_soccernet.py
+  align_events.py
+
+  config/
+    pitch_config.json
+    presets_8k.json
+
+  data/
+    input/
+    output/
+
+  docs/
+
+  projects/
+    <project_name>/
+      project.json
+      source/
+      cache/
+      outputs/
+      debug/
+      runs/
+        <run_name>/
+          run_config.json
+          cache/
+          outputs/
+          debug/
+
+  src/
+    video_io.py
+    player_detector.py
+    player_tracker.py
+    pitch_calibration.py
+    visualization.py
+    utils.py
+
+    analytics/
+      activity.py
+      movement.py
+      pitch_zones.py
+      position_estimation.py
+      sprint_detection.py
+
+    core/
+      analysis.py
+      calibration.py
+      detection.py
+      mask_analytics.py
+      player_identity.py
+      role_classifier.py
+      sam_mask.py
+      team_classifier.py
+      tracking.py
+      video.py
+      visualization.py
+
+    match_analysis/
+      ball_detection.py
+      common.py
+      offside_line.py
+      pass_detection.py
+      player_tracks.py
+      possession.py
+      possession_debug.py
+      pressing.py
+      team_shape.py
+      visualization.py
+
+    datasets/
+      soccernet_adapter.py
+
+    project/
+      project_io.py
+      cache.py
+      schema.py
+
+    gui/
+      main_window.py
+      theme.py
+      video_preview.py
+      widgets.py
+      worker.py
+```
+
+## project方式
+
+1試合ごとに `projects/<name>/project.json` を持ちます。
+
+作成例:
+
+```powershell
+python create_project.py --name match_001 --video "G:/a1/C1385.MP4" --video-alias C1385
+```
+
+コピーして管理したい場合:
+
+```powershell
+python create_project.py --name match_001 --video "G:/a1/C1385.MP4" --copy-video
+```
+
+`project.json` の主な項目:
+
+- `project_name`
+- `video_path`
+- `original_video_path`
+- `video_alias`
+- `video_resolution`
+- `fps`
+- `frame_width`
+- `frame_height`
+- `total_frames`
+- `duration_sec`
+- `is_high_resolution_video`
+- `model`
+- `device`
+- `tracker`
+- `pitch`
+- `target_player`
+- `cache_paths`
+- `output_paths`
+- `runs`
+
+## run方式
+
+設定比較のため、実行ごとに `--run-name` を変えます。
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name quick_test_300 --preset quick_test_300 --device cuda --start-frame 5760
+```
+
+保存先:
+
+```text
+projects/match_001/runs/quick_test_300/
+  run_config.json
   cache/
+    tracks_raw.csv
+    all_tracks.csv
+    lost_frames.csv
+    track_log.json
+    target_profile.json
   outputs/
+    result.mp4
+    trajectory.png
   debug/
-  runs/
+    frames/
 ```
 
-### 2. トラッキング
+## 8K検証ワークフロー
+
+8K動画は重いため、いきなり全尺解析しないでください。
+
+### 1. 動画診断
 
 ```powershell
-python run_tracker.py --project match_001 --tracker botsort.yaml --imgsz 1280 --device cuda
-```
-
-短い実験:
-
-```powershell
-python run_tracker.py --project match_001 --run-name botsort_strict --tracker botsort.yaml --imgsz 1280 --strict-target-lock --max-frames 300
-```
-
-主なオプション:
-
-- `--run-name`: `projects/<name>/runs/<run-name>/` に結果保存
-- `--start-frame`: ROI選択を始めるフレーム
-- `--model`: `yolov8n.pt`, `yolov8s.pt` など
-- `--device`: `cpu`, `cuda`
-- `--tracker`: `bytetrack.yaml`, `botsort.yaml`
-- `--imgsz`: 遠景では1280以上を試す
-- `--conf`, `--iou`: YOLO推論しきい値
-- `--strict-target-lock`: 別人へ飛ぶよりlostを優先
-- `--min-target-score`: 対象候補採用の最低スコア
-- `--max-pixel-jump`: ワープ防止ゲート
-
-### 3. ピッチキャリブレーション
-
-GUIまたはCLIで、映像上のピッチ基準点をクリックしてホモグラフィを作ります。
-
-```powershell
-python calibrate_pitch.py --project match_001 --frame 0
-```
-
-4点方式は簡易版です。実動画では8点以上を推奨します。
-
-```powershell
-python calibrate_pitch.py --project match_001 --frame 0 --preset-points "top_left_corner,top_right_corner,bottom_right_corner,bottom_left_corner,center_spot,halfway_top_touchline,halfway_bottom_touchline,left_penalty_area_top_right,left_penalty_area_bottom_right,right_penalty_area_top_left,right_penalty_area_bottom_left"
-```
-
-点名一覧:
-
-```powershell
-python calibrate_pitch.py --list-points
-```
-
-確認ファイル:
-
-- `outputs/pitch_calibration_overlay.png`
-- `outputs/pitch_warp_preview.png`
-- `cache/pitch_config.json`
-
-`pitch_warp_preview.png` でピッチ外枠、センターライン、ペナルティエリア、ゴールエリアの位置を確認してください。
-
-### 4. Lost補間
-
-別人へ飛ばすより、一度lostにして後処理で補間する方が安全です。
-
-```powershell
-python interpolate_lost.py --project match_001 --run-name botsort_strict
+python video_probe.py --project projects/match_001
 ```
 
 出力:
 
-- `cache/tracks_interpolated.csv`
-- `cache/interpolation_log.json`
-- `outputs/interpolated_trajectory.png`
+- `outputs/video_probe_report.json`
 
-### 5. 分析
+確認項目:
+
+- resolution
+- fps
+- frame_count
+- duration_sec
+- codec
+- estimated_file_size_gb
+- recommended_presets
+- 4K/8K warning
+
+### 2. ピッチキャリブレーション
 
 ```powershell
-python analyze_track.py --project match_001 --run-name botsort_strict
+python calibrate_pitch.py --project projects/match_001 --frame 5760
 ```
 
-入力CSVの優先順:
+出力:
 
-1. `tracks_corrected.csv`
-2. `tracks_interpolated.csv`
-3. `tracks_raw.csv`
+- `cache/pitch_config.json`
+- `outputs/pitch_calibration_overlay.png`
+- `outputs/pitch_warp_preview.png`
+
+距離・速度・ヒートマップを見る前に、必ず `pitch_warp_preview.png` を確認します。
+
+### 3. quick test
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name quick_test_300 --preset quick_test_300 --device cuda --start-frame 5760
+python analyze_track.py --project projects/match_001 --run-name quick_test_300
+python validate_analysis.py --project projects/match_001 --run-name quick_test_300
+```
+
+### 4. quality test
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name quality_test_600 --preset quality_test_600 --device cuda --start-frame 5760
+python analyze_track.py --project projects/match_001 --run-name quality_test_600
+python validate_analysis.py --project projects/match_001 --run-name quality_test_600
+```
+
+### 5. high quality test
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name high_quality_1200 --preset high_quality_1200 --device cuda --start-frame 5760
+python analyze_track.py --project projects/match_001 --run-name high_quality_1200
+python validate_analysis.py --project projects/match_001 --run-name high_quality_1200
+```
+
+### 6. run比較
+
+```powershell
+python compare_8k_runs.py --project projects/match_001
+```
+
+出力:
+
+- `outputs/8k_run_comparison.csv`
+- `outputs/8k_run_comparison.png`
+- `outputs/8k_run_comparison_report.json`
+
+### 7. full run
+
+短区間で設定が決まってから実行します。
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name full_run_safe --preset full_run_safe --device cuda --start-frame 5760
+```
+
+## 8Kプリセット
+
+`config/presets_8k.json` に定義されています。
+
+| preset | 用途 | 主な設定 |
+|---|---|---|
+| `quick_test_300` | 最初の短区間確認 | 300 frames, imgsz 1280, conf 0.15 |
+| `quality_test_600` | 実用寄り短区間 | 600 frames, imgsz 1920, conf 0.12 |
+| `high_quality_1200` | 高品質検証 | 1200 frames, imgsz 2560, conf 0.10 |
+| `full_run_safe` | 全尺候補 | imgsz 1920, debug保存OFF |
+
+CLIで明示した値はpresetより優先されます。
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name custom_test --preset quality_test_600 --imgsz 2560 --device cuda
+```
+
+## Player Tracking CLI
+
+基本:
+
+```powershell
+python run_tracker.py --project projects/match_001 --run-name botsort_test --tracker botsort.yaml --model yolov8s.pt --imgsz 1920 --conf 0.05 --device cuda --start-frame 5760 --max-frames 300 --save-debug-frames --initial-roi-match-mode auto
+```
+
+主なオプション:
+
+- `--project`: project指定
+- `--run-name`: run保存先
+- `--preset`: 8K preset指定
+- `--start-frame`: ROI選択開始フレーム
+- `--model`: `yolov8n.pt`, `yolov8s.pt`, `yolov8m.pt` など
+- `--device`: `cpu`, `cuda`, `0`
+- `--tracker`: `bytetrack.yaml`, `botsort.yaml`
+- `--imgsz`: 推論画像サイズ
+- `--conf`: 検出confidence
+- `--iou`: NMS IoU
+- `--strict-target-lock`: 別人へ飛ぶよりlostを優先
+- `--min-target-score`: 対象採用スコア
+- `--initial-roi-match-mode`: `iou`, `center`, `nearest`, `auto`
+- `--initial-roi-max-distance-px`: 初期ROIと検出bboxの距離許容
+- `--target-profile`: 既存ROI/profileを再利用
+- `--use-sam-mask`: SAM診断用。追跡判断には使わない
+- `--sam-score-mode off`: デフォルト。SAMは記録のみ
+
+8K ROI debug出力:
+
+- `outputs/initial_detection_debug.png`
+- `outputs/initial_detection_debug.json`
+
+## Player Analysis CLI
+
+```powershell
+python interpolate_lost.py --project projects/match_001 --run-name quick_test_300
+python analyze_track.py --project projects/match_001 --run-name quick_test_300
+python validate_analysis.py --project projects/match_001 --run-name quick_test_300
+python compare_tracks.py --project projects/match_001 --run-name quick_test_300
+python generate_clips.py --project projects/match_001 --run-name quick_test_300 --pre-sec 3 --post-sec 3
+python generate_analysis_report.py --project projects/match_001 --run-name quick_test_300
+```
 
 主な出力:
 
 - `outputs/track_analyzed.csv`
 - `outputs/summary.json`
+- `outputs/analysis_report.json`
+- `outputs/analysis_report.md`
+- `outputs/validation_report.json`
+- `outputs/validation_report.md`
 - `outputs/pitch_trajectory.png`
 - `outputs/heatmap.png`
 - `outputs/heatmap_occupancy.png`
 - `outputs/heatmap_movement.png`
 - `outputs/speed_graph.png`
-- `outputs/zone_statistics.json`
-- `outputs/position_estimation.json`
-- `outputs/sprint_report.json`
-- `outputs/activity_report.json`
-
-### 6. 妥当性チェック
-
-分析結果を信用する前に実行してください。
-
-```powershell
-python validate_analysis.py --project match_001 --run-name botsort_strict
-```
-
-出力:
-
-- `outputs/validation_report.json`
-- `outputs/validation_report.md`
-
-チェック内容:
-
-- 総移動距離が過大でないか
-- 最高速度が人間として異常でないか
-- `speed_km_h` にNaN/infがないか
-- ピッチ範囲外座標が多すぎないか
-- ゾーン滞在時間が解析時間と近いか
-- スプリント数が短時間runで過剰でないか
-- lost率が高すぎないか
-- `calibration_quality` がbadでないか
-
-### 7. 比較レポート
-
-```powershell
-python compare_tracks.py --project match_001 --run-name botsort_strict
-```
-
-出力:
-
-- `outputs/track_comparison.png`
-- `outputs/track_comparison_report.json`
-
-### 8. 自動クリップ生成
-
-```powershell
-python generate_clips.py --project match_001 --run-name botsort_strict --pre-sec 3 --post-sec 3
-```
-
-生成イベント:
-
-- `max_speed`
-- `acceleration`
-- `lost_events`
-- `interpolated_events`
-- `speed_outliers`
-- `sprint_events`
-
-出力:
-
-- `outputs/clips/*.mp4`
+- `outputs/direction_map.png`
+- `outputs/acceleration_graph.png`
+- `outputs/activity_timeline.png`
+- `outputs/movement_network.png`
+- `outputs/zone_transition.png`
 - `outputs/clips/clips_manifest.json`
+- `outputs/clips/*.mp4`
 
-## run管理
+## Match Analysis CLI
 
-設定比較したい場合は `--run-name` を使います。
-
-```powershell
-python run_tracker.py --project match_001 --run-name imgsz1280_botsort --tracker botsort.yaml --imgsz 1280
-python run_tracker.py --project match_001 --run-name imgsz1600_botsort --tracker botsort.yaml --imgsz 1600
-```
-
-run指定時の保存先:
-
-```text
-projects/match_001/runs/<run-name>/
-  cache/
-  outputs/
-  debug/
-  run_config.json
-```
-
-指定しない場合は従来通りproject直下の `cache/`, `outputs/`, `debug/` を使います。
-
-## Results画面の見方
-
-GUIのResults画面は解析結果ダッシュボードです。
-
-上部:
-
-- Tracking Quality
-- Lost Frames
-- Validation
-- Estimated Position
-- Total Distance
-- Max Speed
-- Average Speed
-
-中央:
-
-- Pitch Trajectory
-- Occupancy Heatmap
-- Movement Heatmap
-- Speed Graph
-
-下部:
-
-- SAM / Team / Role Summary
-- Track comparison
-- report files
-- clips list
-
-未生成ファイルは控えめに「未生成」と表示されます。
-
-## SAM optional検証
-
-SAMは本体必須ではありません。まずは診断・特徴抽出用途です。追跡判断へ直接入れるのは現時点では推奨しません。
-
-追加セットアップ:
+ボール検出、保持推定、パス候補、チーム形状、プレッシング、簡易オフサイドラインを研究用に出力します。
 
 ```powershell
-pip install -r requirements-sam.txt
+python detect_ball.py --project projects/match_001 --run-name quick_test_300
+python annotate_ball.py --project projects/match_001 --run-name quick_test_300
+python analyze_match.py --project projects/match_001 --run-name quick_test_300 --max-possession-distance-m 12
+python validate_match_analysis.py --project projects/match_001 --run-name quick_test_300
+python debug_possession.py --project projects/match_001 --run-name quick_test_300 --threshold-m 12
+python tune_possession_threshold.py --project projects/match_001 --run-name quick_test_300
 ```
 
-SAM checkpointはリポジトリにコミットしません。`checkpoints/` などローカルに置いてください。
+主な出力:
 
-実験:
+- `outputs/ball_tracks.csv`
+- `outputs/ball_annotations.csv`
+- `outputs/ball_interpolation_report.json`
+- `outputs/ball_trajectory.png`
+- `outputs/possession_timeline.csv`
+- `outputs/possession_report.json`
+- `outputs/possession_graph.png`
+- `outputs/pass_events.csv`
+- `outputs/pass_network.json`
+- `outputs/pass_network.png`
+- `outputs/team_shape_timeline.csv`
+- `outputs/team_shape_report.json`
+- `outputs/formation_map.png`
+- `outputs/pressing_timeline.csv`
+- `outputs/pressing_report.json`
+- `outputs/pressing_graph.png`
+- `outputs/offside_line_timeline.csv`
+- `outputs/offside_line_preview.png`
+- `outputs/match_analysis_report.json`
+- `outputs/match_analysis_report.md`
+- `outputs/match_validation_report.json`
+- `outputs/match_validation_report.md`
+
+## Multi Player Tracking / Dataset Layer
+
+`all_tracks.csv` を研究用の全選手トラック形式へ変換します。
 
 ```powershell
-python experiment_sam_mask.py --project projects/test-001 --run-name botsort_strict --frame 100 --sam-checkpoint checkpoints/sam_vit_b_01ec64.pth
+python standardize_all_tracks.py --project projects/match_001 --run-name quick_test_300
+python evaluate_tracking.py --project projects/match_001 --run-name quick_test_300
+python evaluate_match_analysis.py --project projects/match_001 --run-name quick_test_300
 ```
 
-run_tracker統合診断:
+出力:
+
+- `outputs/players_tracks_standardized.csv`
+- `outputs/players_tracks_report.json`
+- `outputs/player_track_quality.csv`
+- `outputs/player_track_quality_report.json`
+- `outputs/player_track_quality.png`
+- `outputs/all_players_trajectory.png`
+- `outputs/team_trajectories.png`
+- `outputs/player_presence_timeline.png`
+- `outputs/tracking_evaluation_report.json`
+- `outputs/tracking_evaluation.md`
+- `outputs/match_analysis_evaluation_report.json`
+- `outputs/match_analysis_evaluation.md`
+
+## Dataset Import
+
+汎用動画:
 
 ```powershell
-python run_tracker.py --project projects/test-001 --run-name sam_mask_diagnostic --tracker botsort.yaml --imgsz 1280 --strict-target-lock --use-sam-mask --sam-score-mode off --sam-checkpoint checkpoints/sam_vit_b_01ec64.pth --sam-model-type vit_b --max-frames 300
+python import_match_dataset.py --name imported_match --video "D:/footage/match.mp4"
 ```
 
-重要:
-
-- デフォルトは `--sam-score-mode off`
-- SAMはmask生成、masked color特徴、team/role分類の参考、debug overlay、report用途
-- tracking_success_rateが悪化する場合はscoreに使わない
-- SAM3は本体統合せず、別ブランチ/別環境で後日検証
-
-比較:
+SoccerNet風データ:
 
 ```powershell
-python compare_sam_results.py --project projects/test-001 --run-name botsort_strict
+python import_soccernet.py --dataset-root D:/datasets/SoccerNet --game-id sample_game --output-project projects/soccernet_sample
+python align_events.py --project projects/soccernet_sample --run-name quick_test_300
 ```
 
-統合レポート:
+出力:
+
+- `cache/soccernet_metadata.json`
+- `cache/soccernet_events.csv`
+- `outputs/event_alignment.csv`
+- `outputs/event_alignment_report.json`
+
+## GUI担当者向け情報
+
+GUIは本体ロジックへ直接依存しすぎず、CLIを呼ぶ構成で作るのが安全です。
+
+推奨:
+
+- Python実行ファイルはプロジェクトルートの `.venv\Scripts\python.exe` を優先
+- subprocessは `encoding="utf-8"`, `errors="replace"` を指定
+- envに `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8` を入れる
+- projectは `project.json` を読む
+- run一覧は `projects/<name>/runs/*` を読む
+- 結果表示は `outputs/*.json`, `outputs/*.png`, `outputs/clips/clips_manifest.json` を読む
+- CLI実行ログはstdout/stderrをそのままGUIログへ流す
+- 8K素材では必ずpreset選択UIを置く
+- SAMは診断用として表示するだけで、追跡判断ON/OFFの主機能にしない
+
+GUIが呼ぶべき代表コマンド:
 
 ```powershell
-python generate_analysis_report.py --project projects/test-001 --run-name sam_mask_diagnostic
+python video_probe.py --project projects/match_001
+python run_tracker.py --project projects/match_001 --run-name quick_test_300 --preset quick_test_300 --device cuda --start-frame 5760
+python analyze_track.py --project projects/match_001 --run-name quick_test_300
+python validate_analysis.py --project projects/match_001 --run-name quick_test_300
+python analyze_match.py --project projects/match_001 --run-name quick_test_300
+python compare_8k_runs.py --project projects/match_001
 ```
 
-## 推奨撮影条件
+GUIで最低限表示したい項目:
 
-- FX3をサイドライン中央付近に設置
-- なるべく高い位置から撮影
-- 4K/60fps推奨
-- 三脚固定
-- パン・ズームなし
-- 露出固定
-- ホワイトバランス固定
-- フォーカス固定
-- シャッター速度は1/125前後
-- S-Logより通常のピクチャープロファイル推奨
-- コートラインが見えるように撮影
+- Project: video, resolution, fps, duration, current run, high-resolution warning
+- Tracking: preset, model, device, start-frame, run-name, result.mp4 status, tracking_success_rate, lost_frame_count
+- Calibration: pitch_config status, calibration_quality, overlay/warp preview
+- Player Analysis: summary, validation, trajectory, heatmaps, speed graph, movement outputs
+- Match Analysis: ball detection rate, possession unknown rate, pass count, team shape, pressing graph
+- Runs: runごとの比較、outputs/cache/debugフォルダを開くボタン
 
-## 実動画で最初に確認するチェックリスト
+## GUI起動
 
-- まず `--max-frames 300` など短い範囲で試す
-- 対象選手が見やすい `--start-frame` を選ぶ
-- ROIは頭から足元まで少し余裕を持って囲む
-- `result.mp4` で枠が対象選手に乗り続けるか確認
-- `lost_frames.csv` の数を確認
-- `track_log.json` の `tracking_success_rate` を確認
-- ByteTrackでIDが飛ぶ場合は `--tracker botsort.yaml`
-- 遠景で検出漏れが多い場合は `--imgsz 1280` 以上
-- 別人へ飛ぶ場合は `--strict-target-lock`
-- まだ飛ぶ場合は `--min-target-score` を上げる
-- `--max-pixel-jump` を下げる
-- 短いlost区間は `interpolate_lost.py`
-- 分析後は `validate_analysis.py`
-- キャリブレーションは8点以上を画面全体に散らす
-- `pitch_warp_preview.png` を必ず確認
-
-## 精度上の限界
-
-- 単眼固定カメラなので奥行き推定に限界があります。
-- 選手同士が重なるとIDが入れ替わることがあります。
-- bbox下辺中央を足元として使うため、検出bboxの揺れが距離・速度に影響します。
-- 緑ユニフォームは芝と混ざりやすく、色特徴だけでは不安定です。
-- レフリー除外・チーム分類はルールベースのため誤判定があります。
-- Lost補間は短い欠損向けです。長いlost区間は手動補正を推奨します。
-- ホモグラフィは平面近似です。広角歪みや高低差は補正しきれません。
-
-## 文字化け対策
-
-CLI/GUIはUTF-8前提です。Windows CMDでMarkdownやJSONを見る場合は以下を実行してください。
-
-```cmd
-chcp 65001
-type projects\match_001\outputs\validation_report.md
-```
-
-PowerShellでは必要に応じて:
+既存GUI MVP:
 
 ```powershell
-$env:PYTHONIOENCODING="utf-8"
-$env:PYTHONUTF8="1"
 python app.py
 ```
 
-## トラブルシュート
+今後GUIを作り直す場合も、CLI互換を壊さなければ本体処理はそのまま使えます。
 
-- `python` が見つからない: `.venv\Scripts\activate` 後に実行してください。
-- `cv2` がない: `pip install -r requirements.txt` を確認してください。
-- GPUで落ちる: `--device cpu` で再実行してください。
-- YOLOモデルが読めない: `--model yolov8n.pt` またはローカルの`.pt`パスを指定してください。
-- キャリブレーションがbad: 点数を増やし、画面全体に散らしてください。
-- 追跡が別人に飛ぶ: `--strict-target-lock`, `--min-target-score`, `--max-pixel-jump` を調整してください。
+## SAM optional setup
 
-## 今後の候補
-
-- GUI内ROI選択
-- 手動補正UI
-- レンズ歪み補正
-- ピッチライン自動検出
-- 複数選手トラッキング
-- ReIDモデルの導入
-- SAM/SAM2の限定区間補助
-
-## 参考
-
-- Ultralytics YOLO Tracking: https://docs.ultralytics.com/modes/track/
-- PyTorch Start Locally: https://pytorch.org/get-started/locally/
-
-## Research Edition: Movement Analytics
-
-`analyze_track.py` は、従来の距離・速度・ヒートマップに加えて、研究用のMovement Analyticsを出力します。
+SAMは任意依存です。通常運用では不要です。
 
 ```powershell
-python analyze_track.py --project match_001 --run-name botsort_strict
-python generate_analysis_report.py --project match_001 --run-name botsort_strict
-python validate_analysis.py --project match_001 --run-name botsort_strict
+python -m pip install -r requirements-sam.txt
 ```
-
-追加出力:
-
-- `outputs/movement_timeline.csv`
-- `outputs/speed_profile.json`
-- `outputs/movement_network.json`
-- `outputs/position_stability.json`
-- `outputs/zone_transition.json`
-- `outputs/direction_map.png`
-- `outputs/activity_timeline.png`
-- `outputs/acceleration_graph.png`
-- `outputs/movement_network.png`
-- `outputs/zone_transition.png`
-
-主な追加指標:
-
-- Acceleration / Deceleration
-- Direction Change / Turning Angle
-- Stop Count
-- Standing / Walking / Jogging / Running / Sprint などのActivity分類
-- Fatigue Index `0-100`
-- Position Stability
-- Zone Transition Matrix
-- Movement Network
 
 注意:
 
-- SAMは引き続き診断用途です。tracking decisionには使いません。
-- Movement Analyticsは `track_analyzed.csv` と `summary.json` を拡張しますが、`tracks_raw.csv` は変更しません。
-- 既存runは `analyze_track.py --project ... --run-name ...` を再実行すれば再解析できます。
-- 研究用途では、解析後に必ず `validate_analysis.py` を実行して、速度・加速度・方向変化・ゾーン遷移の妥当性を確認してください。
+- SAM checkpointはリポジトリにコミットしない
+- `checkpoints/` に各自で配置する
+- SAM3は未統合。ライセンス・環境要件を確認してから別ブランチで検証する
+- 現在SAMはmask診断・特徴抽出・可視化用途。tracking decisionには使わない
+
+## 既知の限界
+
+- 汎用YOLOのsports ballは遠景サッカー映像で検出率が低い
+- ボール解析は手動疎アノテーション + 補間が現実的
+- 固定カメラ1台のため、重なり・遮蔽・遠景ではID switchが起きる
+- ホモグラフィ誤差が距離・速度・possession判定に影響する
+- 8Kは処理負荷が高く、GPUメモリとストレージを大きく使う
+- 緑ユニフォームは芝と混ざりやすく、色特徴だけでは不安定
+- Match Analysisは研究用MVPであり、公式判定には使えない
+
+## 開発時の確認コマンド
+
+```powershell
+python -m py_compile run_tracker.py create_project.py calibrate_pitch.py analyze_track.py validate_analysis.py video_probe.py run_8k_test_pipeline.py compare_8k_runs.py
+python run_tracker.py --help
+python create_project.py --help
+python video_probe.py --help
+python compare_8k_runs.py --help
+```
+
+GUI関連:
+
+```powershell
+python -m py_compile app.py src/gui/main_window.py src/gui/widgets.py src/gui/video_preview.py src/gui/worker.py src/gui/theme.py
+python app.py
+```
+
+## Git運用メモ
+
+現在の統合対象ブランチ:
+
+- `feature/match-analysis-ai`
+
+mainへまとめる場合:
+
+```powershell
+git checkout main
+git merge feature/match-analysis-ai
+```
+
+未コミット変更がある場合は、先にcommitしてください。
+
+```powershell
+git status
+git add README.md create_project.py run_tracker.py src config *.py
+git commit -m "Consolidate analysis platform and 8K workflow"
+git checkout main
+git merge feature/match-analysis-ai
+```

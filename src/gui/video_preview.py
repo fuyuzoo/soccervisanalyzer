@@ -4,7 +4,7 @@ from pathlib import Path
 
 import cv2
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout
 
 
@@ -12,6 +12,7 @@ class VideoPreviewWidget(QGroupBox):
     frame_changed = Signal(int)
     start_frame_requested = Signal(int)
     calibration_frame_requested = Signal(int)
+    image_clicked = Signal(int, int)
 
     def __init__(self) -> None:
         super().__init__("動画プレビュー")
@@ -21,11 +22,14 @@ class VideoPreviewWidget(QGroupBox):
         self.total_frames = 0
         self.current_frame_index = 0
         self.current_pixmap: QPixmap | None = None
+        self.overlay_points: list[dict] = []
 
         self.image_label = QLabel("動画未選択/未検出")
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label.setMinimumSize(420, 240)
         self.image_label.setObjectName("videoPreview")
+        self.image_label.setMouseTracking(True)
+        self.image_label.mousePressEvent = self._handle_image_click
 
         self.info_label = QLabel("frame: - / time: -")
         self.path_label = QLabel("-")
@@ -52,6 +56,10 @@ class VideoPreviewWidget(QGroupBox):
         layout.addWidget(self.path_label)
         layout.addLayout(button_row)
         self._set_controls_enabled(False)
+
+    def set_overlay_points(self, points: list[dict] | None) -> None:
+        self.overlay_points = list(points or [])
+        self._update_pixmap()
 
     def load_video(self, path: str | Path | None) -> None:
         self.close_video()
@@ -89,6 +97,7 @@ class VideoPreviewWidget(QGroupBox):
         self.total_frames = 0
         self.current_frame_index = 0
         self.current_pixmap = None
+        self.overlay_points = []
         self.slider.blockSignals(True)
         self.slider.setRange(0, 0)
         self.slider.setValue(0)
@@ -131,8 +140,48 @@ class VideoPreviewWidget(QGroupBox):
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
+        if self.overlay_points:
+            scaled = QPixmap(scaled)
+            painter = QPainter(scaled)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            scale_x = scaled.width() / max(1, self.current_pixmap.width())
+            scale_y = scaled.height() / max(1, self.current_pixmap.height())
+            for index, point in enumerate(self.overlay_points, start=1):
+                try:
+                    x = float(point.get("x", 0.0)) * scale_x
+                    y = float(point.get("y", 0.0)) * scale_y
+                except (TypeError, ValueError):
+                    continue
+                label = str(point.get("label") or "")
+                order = int(point.get("index") or index)
+                text = f"{order}:{label}" if label else str(order)
+                painter.setPen(QPen(QColor("#0f1318"), 5))
+                painter.drawEllipse(int(x) - 7, int(y) - 7, 14, 14)
+                painter.drawText(int(x) + 10, int(y) - 10, text)
+                painter.setPen(QPen(QColor("#ffd33d"), 2))
+                painter.drawEllipse(int(x) - 7, int(y) - 7, 14, 14)
+                painter.setPen(QPen(QColor("#ffd33d"), 1))
+                painter.drawText(int(x) + 10, int(y) - 10, text)
+            painter.end()
         self.image_label.setText("")
         self.image_label.setPixmap(scaled)
+
+    def _handle_image_click(self, event) -> None:
+        if self.current_pixmap is None or self.current_pixmap.isNull():
+            return
+        displayed = self.image_label.pixmap()
+        if displayed is None or displayed.isNull():
+            return
+        offset_x = (self.image_label.width() - displayed.width()) / 2.0
+        offset_y = (self.image_label.height() - displayed.height()) / 2.0
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        click_x = float(pos.x()) - offset_x
+        click_y = float(pos.y()) - offset_y
+        if click_x < 0 or click_y < 0 or click_x > displayed.width() or click_y > displayed.height():
+            return
+        original_x = click_x * self.current_pixmap.width() / max(1, displayed.width())
+        original_y = click_y * self.current_pixmap.height() / max(1, displayed.height())
+        self.image_clicked.emit(int(round(original_x)), int(round(original_y)))
 
     def _update_info(self) -> None:
         time_sec = self.current_frame_index / self.fps if self.fps > 0 else 0.0

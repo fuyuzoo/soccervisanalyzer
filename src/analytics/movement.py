@@ -170,9 +170,9 @@ def summarize_movement(df: pd.DataFrame, fps: float | None = None) -> dict[str, 
     direction_change = _numeric(df, "direction_change_deg").where(valid).fillna(0.0)
     activity = df.get("movement_activity", df.get("activity", pd.Series("Idle", index=df.index))).astype(str)
 
-    stop_start = (df.get("is_stop", pd.Series(False, index=df.index)).astype(bool)) & (
-        ~df.get("is_stop", pd.Series(False, index=df.index)).astype(bool).shift(1).fillna(False)
-    )
+    stop_flags = df.get("is_stop", pd.Series(False, index=df.index)).astype(bool)
+    previous_stop_flags = stop_flags.shift(1, fill_value=False).astype(bool)
+    stop_start = stop_flags & (~previous_stop_flags)
     thresholds = [15, 30, 45, 90, 120, 180]
     direction_stats = {f"over_{threshold}_deg": int((direction_change >= threshold).sum()) for threshold in thresholds}
     activity_counts = {str(k): int(v) for k, v in activity.value_counts().items()}
@@ -317,4 +317,3 @@ def movement_timeline(df: pd.DataFrame) -> pd.DataFrame:
     if "estimated_position" in out.columns:
         out["position"] = out["estimated_position"]
     return out
-

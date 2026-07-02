@@ -4,6 +4,8 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import sys
+import traceback
 
 import cv2
 import pandas as pd
@@ -21,7 +23,7 @@ from src.project.project_io import (
     update_project_run,
     utc_now_iso,
 )
-from src.utils import AppError, configure_utf8_stdio, ensure_dir, ensure_parent_dir, load_json, print_error, print_info, save_json
+from src.utils import AppError, bbox_center, bbox_iou, configure_utf8_stdio, ensure_dir, ensure_parent_dir, load_json, print_error, print_info, roi_to_xyxy, save_json
 from src.video_io import VideoReader, VideoWriter
 
 
@@ -33,6 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--video", help="入力mp4動画")
     parser.add_argument("--project", help="projects/<name>/project.json を使う。例: --project match_001")
     parser.add_argument("--run-name", help="project/runs/<run-name>/ に結果を保存する。未指定なら従来通りproject直下")
+    parser.add_argument("--preset", help="8K tracking preset name from --preset-file")
+    parser.add_argument("--preset-file", default="config/presets_8k.json", help="tracking preset JSON file")
     parser.add_argument("--output", default="data/output/result.mp4", help="枠付き出力動画")
     parser.add_argument("--csv", default="data/output/track.csv", help="追跡CSV")
     parser.add_argument("--all-tracks-csv", default="data/output/all_tracks.csv", help="全人物候補の追跡CSV")
@@ -93,6 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.set_defaults(strict_target_lock=None)
     parser.add_argument("--min-target-score", type=float, help="対象候補として採用する最低スコア。未指定ならproject設定または0.45")
+    parser.add_argument("--initial-roi-match-mode", choices=["iou", "center", "nearest", "auto"], default="auto", help="How to match the initial ROI with person detections")
+    parser.add_argument("--initial-roi-max-distance-px", type=float, help="Max center distance in pixels for initial ROI matching. Default is about 3%% of video width")
     parser.add_argument(
         "--disable-debug-frames",
         dest="save_debug_frames",
@@ -129,15 +135,145 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def select_target_roi(frame) -> tuple[int, int, int, int]:
-    print_info("対象選手を矩形選択してください。Enter/Spaceで確定、Escでキャンセルです。")
-    roi = cv2.selectROI("Select target player", frame, showCrosshair=True, fromCenter=False)
-    cv2.destroyWindow("Select target player")
-    x, y, w, h = map(int, roi)
-    if w <= 0 or h <= 0:
-        raise AppError("対象選手のROI選択がキャンセルされました。")
+def _clamp_roi(roi: tuple[int, int, int, int], width: int, height: int) -> tuple[int, int, int, int]:
+    x, y, w, h = [int(v) for v in roi]
+    x = max(0, min(x, max(0, width - 1)))
+    y = max(0, min(y, max(0, height - 1)))
+    w = max(1, min(w, width - x))
+    h = max(1, min(h, height - y))
     return x, y, w, h
 
+
+def select_target_roi(frame) -> tuple[tuple[int, int, int, int], dict]:
+    print_info("Select the target player ROI. Press Enter/Space to confirm, Esc to cancel.")
+    original_h, original_w = frame.shape[:2]
+    max_display_w = 1920
+    max_display_h = 1080
+    display_scale = min(1.0, max_display_w / max(1, original_w), max_display_h / max(1, original_h))
+    if display_scale < 1.0:
+        display_w = max(1, int(round(original_w * display_scale)))
+        display_h = max(1, int(round(original_h * display_scale)))
+        display_frame = cv2.resize(frame, (display_w, display_h), interpolation=cv2.INTER_AREA)
+    else:
+        display_frame = frame
+        display_h, display_w = original_h, original_w
+    scale_x = display_w / max(1, original_w)
+    scale_y = display_h / max(1, original_h)
+    roi_display = cv2.selectROI("Select target player", display_frame, showCrosshair=True, fromCenter=False)
+    cv2.destroyWindow("Select target player")
+    dx, dy, dw, dh = map(int, roi_display)
+    if dw <= 0 or dh <= 0:
+        raise AppError("Target player ROI selection was cancelled.")
+    original_roi = (
+        int(round(dx / max(scale_x, 1e-9))),
+        int(round(dy / max(scale_y, 1e-9))),
+        int(round(dw / max(scale_x, 1e-9))),
+        int(round(dh / max(scale_y, 1e-9))),
+    )
+    original_roi = _clamp_roi(original_roi, original_w, original_h)
+    debug_info = {
+        "original_frame_width": int(original_w),
+        "original_frame_height": int(original_h),
+        "display_frame_width": int(display_w),
+        "display_frame_height": int(display_h),
+        "display_scale_x": float(scale_x),
+        "display_scale_y": float(scale_y),
+        "selected_roi_display": [int(dx), int(dy), int(dw), int(dh)],
+        "selected_roi_original": [int(v) for v in original_roi],
+        "selected_roi_area": int(original_roi[2] * original_roi[3]),
+    }
+    for key, value in debug_info.items():
+        print_info(f"ROI diagnostic {key}: {value}")
+    return original_roi, debug_info
+
+
+def _point_inside_bbox(point: tuple[float, float], bbox: tuple[float, float, float, float]) -> bool:
+    x, y = point
+    x1, y1, x2, y2 = bbox
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def save_initial_detection_debug(
+    frame,
+    detections,
+    roi: tuple[int, int, int, int],
+    output_dir: str | Path,
+    frame_index: int,
+    args: argparse.Namespace,
+    roi_debug_info: dict | None = None,
+) -> None:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    image_path = output_dir / "initial_detection_debug.png"
+    json_path = output_dir / "initial_detection_debug.json"
+    frame_h, frame_w = frame.shape[:2]
+    roi_bbox = roi_to_xyxy(roi)
+    roi_cx, roi_cy = bbox_center(roi_bbox)
+    max_side = 1920
+    draw_scale = min(1.0, max_side / max(1, max(frame_w, frame_h)))
+    if draw_scale < 1.0:
+        draw_w = max(1, int(round(frame_w * draw_scale)))
+        draw_h = max(1, int(round(frame_h * draw_scale)))
+        debug_frame = cv2.resize(frame, (draw_w, draw_h), interpolation=cv2.INTER_AREA)
+    else:
+        debug_frame = frame.copy()
+
+    def sp(value: float) -> int:
+        return int(round(float(value) * draw_scale))
+
+    rx1, ry1, rx2, ry2 = roi_bbox
+    cv2.rectangle(debug_frame, (sp(rx1), sp(ry1)), (sp(rx2), sp(ry2)), (0, 0, 255), 3)
+    cv2.putText(debug_frame, "ROI", (sp(rx1), max(20, sp(ry1) - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+
+    detection_rows = []
+    nearest = None
+    for det in detections:
+        bbox = tuple(float(v) for v in det.bbox)
+        x1, y1, x2, y2 = bbox
+        iou_value = bbox_iou(bbox, roi_bbox)
+        det_center = bbox_center(bbox)
+        distance = float(((det_center[0] - roi_cx) ** 2 + (det_center[1] - roi_cy) ** 2) ** 0.5)
+        roi_center_in_bbox = _point_inside_bbox((roi_cx, roi_cy), bbox)
+        bbox_center_in_roi = _point_inside_bbox(det_center, roi_bbox)
+        row = {
+            "track_id": int(det.track_id),
+            "bbox": [float(v) for v in bbox],
+            "confidence": float(det.confidence),
+            "iou_with_roi": float(iou_value),
+            "center_distance_px": distance,
+            "roi_center_in_bbox": bool(roi_center_in_bbox),
+            "bbox_center_in_roi": bool(bbox_center_in_roi),
+        }
+        detection_rows.append(row)
+        if nearest is None or distance < nearest["center_distance_px"]:
+            nearest = row
+        cv2.rectangle(debug_frame, (sp(x1), sp(y1)), (sp(x2), sp(y2)), (255, 0, 0), 2)
+        label = f"id={det.track_id} conf={det.confidence:.2f} IoU={iou_value:.3f}"
+        cv2.putText(debug_frame, label, (sp(x1), max(20, sp(y1) - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 0), 2)
+    cv2.imwrite(str(image_path), debug_frame)
+    payload = {
+        "frame_index": int(frame_index),
+        "frame_width": int(frame_w),
+        "frame_height": int(frame_h),
+        "model": str(args.model),
+        "device": str(args.device),
+        "tracker": str(args.tracker),
+        "imgsz": int(args.imgsz),
+        "conf": float(args.conf),
+        "iou": float(args.iou),
+        "initial_roi_match_mode": str(args.initial_roi_match_mode),
+        "initial_roi_max_distance_px": float(args.initial_roi_max_distance_px),
+        "roi": [int(v) for v in roi],
+        "roi_bbox": [float(v) for v in roi_bbox],
+        "roi_debug": roi_debug_info or {},
+        "detection_count": int(len(detections)),
+        "nearest_bbox": nearest,
+        "detections": detection_rows,
+        "debug_image": str(image_path),
+    }
+    save_json(json_path, payload)
+    print_info(f"Initial detection debug image saved: {image_path}")
+    print_info(f"Initial detection debug JSON saved: {json_path}")
 
 def load_homography_matrix(
     project_paths: dict[str, Path] | None,
@@ -209,6 +345,68 @@ def candidate_to_all_track_row(candidate, frame_index: int, time_sec: float) -> 
     }
 
 
+
+PRESET_TO_ARG = {
+    "max_frames": "max_frames",
+    "imgsz": "imgsz",
+    "conf": "conf",
+    "iou": "iou",
+    "tracker": "tracker",
+    "strict_target_lock": "strict_target_lock",
+    "save_debug_frames": "save_debug_frames",
+    "model": "model",
+    "min_target_score": "min_target_score",
+    "max_pixel_jump": "max_pixel_jump",
+    "max_meter_jump": "max_meter_jump",
+}
+
+
+def collect_explicit_cli_dests(parser: argparse.ArgumentParser, argv: list[str]) -> set[str]:
+    option_to_dest: dict[str, str] = {}
+    for action in parser._actions:
+        for option in action.option_strings:
+            option_to_dest[option] = action.dest
+    explicit: set[str] = set()
+    for token in argv:
+        option = token.split("=", 1)[0]
+        dest = option_to_dest.get(option)
+        if dest:
+            explicit.add(dest)
+    return explicit
+
+
+def load_tracking_preset(preset_name: str | None, preset_file: str | Path) -> tuple[dict, Path | None]:
+    if not preset_name:
+        return {}, None
+    preset_path = Path(preset_file)
+    if not preset_path.exists():
+        raise AppError(f"Preset file not found: {preset_path}")
+    presets = load_json(preset_path)
+    if preset_name not in presets:
+        available = ", ".join(sorted(str(name) for name in presets.keys()))
+        raise AppError(f"Preset not found: {preset_name}. Available presets: {available}")
+    preset = presets[preset_name]
+    if not isinstance(preset, dict):
+        raise AppError(f"Preset must be a JSON object: {preset_name}")
+    return dict(preset), preset_path
+
+
+def apply_tracking_preset(args: argparse.Namespace) -> dict:
+    preset, preset_path = load_tracking_preset(getattr(args, "preset", None), getattr(args, "preset_file", "config/presets_8k.json"))
+    args._preset_content = preset
+    args._preset_file_path = str(preset_path) if preset_path is not None else None
+    if not preset:
+        return preset
+    explicit = set(getattr(args, "_explicit_cli_dests", set()))
+    for key, value in preset.items():
+        dest = PRESET_TO_ARG.get(key)
+        if not dest or dest in explicit:
+            continue
+        setattr(args, dest, value)
+    print_info(f"Loaded preset: {args.preset} from {preset_path}")
+    return preset
+
+
 def bbox_to_roi_xywh(bbox: list | tuple) -> tuple[int, int, int, int]:
     if len(bbox) < 4:
         raise AppError("target_profile.json の initial_bbox が不正です。")
@@ -275,6 +473,8 @@ def run(args: argparse.Namespace) -> None:
         if args.save_debug_frames:
             ensure_dir(debug_frames_dir)
 
+    apply_tracking_preset(args)
+
     if not args.video:
         raise AppError("入力動画が指定されていません。例: python run_tracker.py --video data/input/match.mp4")
     args.model = args.model or "yolov8n.pt"
@@ -309,10 +509,20 @@ def run(args: argparse.Namespace) -> None:
         from src.visualization import draw_candidate_debug_overlay, draw_tracking_overlay, save_pixel_trajectory
     except ModuleNotFoundError as exc:
         reader.release()
-        raise AppError(
-            "可視化ライブラリを読み込めませんでした。\n"
-            "仮想環境を有効化し、pip install -r requirements.txt を実行してください。"
-        ) from exc
+        print_error(f"Failed to import visualization module. ModuleNotFoundError: {exc.name}")
+        traceback.print_exc()
+        raise
+    except ImportError as exc:
+        reader.release()
+        missing_name = getattr(exc, "name", None) or str(exc)
+        print_error(f"Failed to import visualization module. ImportError: {missing_name}")
+        traceback.print_exc()
+        raise
+    except Exception:
+        reader.release()
+        print_error("Failed to import visualization module. Full traceback follows.")
+        traceback.print_exc()
+        raise
 
     writer: VideoWriter | None = None
     try:
@@ -320,6 +530,11 @@ def run(args: argparse.Namespace) -> None:
         print_info(f"動画: {info.path} / {info.width}x{info.height} / {info.fps:.2f}fps / {info.frame_count} frames")
         if args.max_pixel_jump is None:
             args.max_pixel_jump = max(1.0, float(info.width) * 0.05)
+        if args.initial_roi_max_distance_px is None:
+            args.initial_roi_max_distance_px = max(50.0, float(info.width) * 0.03)
+        print_info(f"initial ROI match: mode={args.initial_roi_match_mode} / max_distance_px={args.initial_roi_max_distance_px:.1f}")
+        if info.width >= 7000 or info.height >= 4000:
+            print_info("8K/high-resolution video detected. For initial tests, try yolov8s.pt or larger, --imgsz 1920 or 2560, --conf 0.05, botsort.yaml, and --max-frames around 300.")
         homography_matrix, pitch_config_used_path = load_homography_matrix(project_paths, root_project_paths)
         if homography_matrix is None:
             print_info("pitch_configがないため、メートル単位のワープ防止ゲートは無効です。")
@@ -355,10 +570,18 @@ def run(args: argparse.Namespace) -> None:
             raise AppError("開始フレームを読み込めませんでした。--start-frame を確認してください。")
 
         selection_frame = first_frame.copy()
+        roi_debug_info = None
         if target_profile_override is not None:
             roi = bbox_to_roi_xywh(target_profile_override["initial_bbox"])
+            roi_debug_info = {
+                "source": "target_profile",
+                "selected_roi_original": [int(v) for v in roi],
+                "selected_roi_area": int(roi[2] * roi[3]),
+                "original_frame_width": int(info.width),
+                "original_frame_height": int(info.height),
+            }
         else:
-            roi = select_target_roi(first_frame)
+            roi, roi_debug_info = select_target_roi(first_frame)
         if args.save_debug_frames and debug_frames_dir is not None:
             cv2.imwrite(str(debug_frames_dir / f"target_selection_frame_{args.start_frame:06d}.jpg"), selection_frame)
 
@@ -381,6 +604,8 @@ def run(args: argparse.Namespace) -> None:
             max_meter_jump=float(args.max_meter_jump) if homography_matrix is not None else None,
             strict_target_lock=args.strict_target_lock,
             min_target_score=args.min_target_score,
+            initial_roi_match_mode=args.initial_roi_match_mode,
+            initial_roi_max_distance_px=float(args.initial_roi_max_distance_px),
             homography_matrix=homography_matrix,
             sam_mask_provider=sam_mask_provider,
             sam_weight=args.sam_weight if args.use_sam_mask else 0.0,
@@ -400,13 +625,25 @@ def run(args: argparse.Namespace) -> None:
             nonlocal lost_debug_saved, score_debug_saved
             detections = detector.track_frame(frame)
             if initialize:
-                detection = tracker.initialize(
-                    frame,
-                    frame_index,
-                    detections,
-                    roi,
-                    target_profile_override=target_profile_override,
-                )
+                try:
+                    detection = tracker.initialize(
+                        frame,
+                        frame_index,
+                        detections,
+                        roi,
+                        target_profile_override=target_profile_override,
+                    )
+                except AppError:
+                    save_initial_detection_debug(
+                        frame,
+                        detections,
+                        roi,
+                        Path(args.output).parent,
+                        frame_index,
+                        args,
+                        roi_debug_info,
+                    )
+                    raise
                 selected_candidate = next(
                     (
                         candidate
@@ -573,6 +810,9 @@ def run(args: argparse.Namespace) -> None:
             "meter_gate_enabled": homography_matrix is not None,
             "project": str(project_dir) if project_dir is not None else None,
             "run_name": args.run_name,
+            "preset": str(args.preset) if args.preset else None,
+            "preset_file": str(getattr(args, "_preset_file_path", None)) if getattr(args, "_preset_file_path", None) else None,
+            "preset_content": getattr(args, "_preset_content", {}),
             "pitch_config_used": str(pitch_config_used_path) if pitch_config_used_path is not None else None,
             "debug_lost_frames_saved": lost_debug_saved,
             "debug_score_frames_saved": score_debug_saved,
@@ -617,6 +857,8 @@ def run(args: argparse.Namespace) -> None:
                 "target_team": str(args.target_team),
                 "strict_target_lock": bool(args.strict_target_lock),
                 "min_target_score": float(args.min_target_score),
+                "initial_roi_match_mode": str(args.initial_roi_match_mode),
+                "initial_roi_max_distance_px": float(args.initial_roi_max_distance_px),
                 "max_pixel_jump": float(args.max_pixel_jump),
                 "max_meter_jump": float(args.max_meter_jump) if homography_matrix is not None else None,
                 "meter_gate_enabled": homography_matrix is not None,
@@ -648,6 +890,9 @@ def run(args: argparse.Namespace) -> None:
             run_config = {
                 "run_name": args.run_name,
                 "created_at": utc_now_iso(),
+                "preset": str(args.preset) if args.preset else None,
+                "preset_file": str(getattr(args, "_preset_file_path", None)) if getattr(args, "_preset_file_path", None) else None,
+                "preset_content": getattr(args, "_preset_content", {}),
                 "tracker": str(args.tracker),
                 "model": str(args.model),
                 "device": str(detector.device),
@@ -736,6 +981,7 @@ def main() -> int:
     configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args()
+    args._explicit_cli_dests = collect_explicit_cli_dests(parser, sys.argv[1:])
     if not args.video and not args.project:
         print("使い方例:")
         print("  python run_tracker.py --video data/input/match.mp4 --output data/output/result.mp4 --csv data/output/track.csv")

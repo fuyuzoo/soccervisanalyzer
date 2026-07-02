@@ -196,14 +196,17 @@ class MainWindow(QMainWindow):
         self.refresh_projects_button = QPushButton("更新")
         self.open_project_button = QPushButton("開く")
         self.open_project_json_button = QPushButton("project.jsonを選択")
+        self.video_probe_button = QPushButton("Video Probe")
         self.refresh_projects_button.clicked.connect(self.refresh_project_list)
         self.open_project_button.clicked.connect(self.open_selected_project)
         self.open_project_json_button.clicked.connect(self.open_project_json_dialog)
+        self.video_probe_button.clicked.connect(self.run_video_probe)
         open_row.addWidget(self.project_combo, 1)
         open_row.addWidget(self.refresh_projects_button)
         open_row.addWidget(self.open_project_button)
         open_layout.addLayout(open_row)
         open_layout.addWidget(self.open_project_json_button)
+        open_layout.addWidget(self.video_probe_button)
 
         top_row.addWidget(create_box, 1)
         top_row.addWidget(open_box, 1)
@@ -216,6 +219,7 @@ class MainWindow(QMainWindow):
                 ("fps", "FPS"),
                 ("duration", "Duration"),
                 ("current_run", "Current Run"),
+                ("8k_hint", "8K Hint"),
             ],
         )
         self.project_json_view = ReadOnlyTextBox("project.json")
@@ -308,6 +312,10 @@ class MainWindow(QMainWindow):
         self.tracking_run_name_combo.setEditable(True)
         self.tracking_run_name_combo.lineEdit().setPlaceholderText("例: yolo_s_botsort_strict")
         self.tracking_run_name_combo.currentTextChanged.connect(self.refresh_state)
+        self.tracking_preset_combo = QComboBox()
+        self.tracking_preset_combo.addItems(["", "quick_test_300", "quality_test_600", "high_quality_1200", "full_run_safe"])
+        self.tracking_preset_desc = QLabel("Preset empty = manual settings")
+        self.tracking_preset_desc.setWordWrap(True)
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
         self.model_combo.addItems(["yolov8n.pt", "yolov8s.pt"])
@@ -361,6 +369,8 @@ class MainWindow(QMainWindow):
         basic_form = QFormLayout(basic_widget)
         basic_form.addRow("Project", self.tracking_project_label)
         basic_form.addRow("Run Name", self.tracking_run_name_combo)
+        basic_form.addRow("8K Preset", self.tracking_preset_combo)
+        basic_form.addRow("", self.tracking_preset_desc)
         basic_form.addRow("Model", self.model_combo)
         basic_form.addRow("Device", self.device_combo)
         basic_form.addRow("Tracker", self.tracker_combo)
@@ -568,6 +578,18 @@ class MainWindow(QMainWindow):
         self.run_comparison_button.clicked.connect(self.run_comparison)
         self.run_clips_button = QPushButton("Generate Clips")
         self.run_clips_button.clicked.connect(self.run_generate_clips)
+        self.run_match_analysis_button = QPushButton("Match Analysis")
+        self.run_match_analysis_button.clicked.connect(self.run_match_analysis)
+        self.run_match_validation_button = QPushButton("Validate Match Analysis")
+        self.run_match_validation_button.clicked.connect(self.run_match_validation)
+        self.run_standardize_players_button = QPushButton("Standardize Player Tracks")
+        self.run_standardize_players_button.clicked.connect(self.run_standardize_players)
+        self.run_tracking_evaluation_button = QPushButton("Evaluate Tracking")
+        self.run_tracking_evaluation_button.clicked.connect(self.run_tracking_evaluation)
+        self.run_ball_annotation_button = QPushButton("Ball Annotation")
+        self.run_ball_annotation_button.clicked.connect(self.run_ball_annotation)
+        self.run_ball_track_button = QPushButton("Ball Track生成")
+        self.run_ball_track_button.clicked.connect(self.run_ball_track_generation)
 
         self.interpolation_status = StatusLabel()
         self.clips_status = StatusLabel()
@@ -628,6 +650,16 @@ class MainWindow(QMainWindow):
             )
         )
         pipeline_layout.addWidget(self.run_comparison_button)
+        match_box = QGroupBox("Match Analysis")
+        match_layout = QVBoxLayout(match_box)
+        match_layout.addWidget(QLabel("全選手候補とボール候補から、保持・パス・チーム形状・プレス指標を研究用に推定します。"))
+        match_layout.addWidget(self.run_ball_annotation_button)
+        match_layout.addWidget(self.run_ball_track_button)
+        match_layout.addWidget(self.run_standardize_players_button)
+        match_layout.addWidget(self.run_tracking_evaluation_button)
+        match_layout.addWidget(self.run_match_analysis_button)
+        match_layout.addWidget(self.run_match_validation_button)
+        pipeline_layout.addWidget(match_box)
 
         self.summary_panel = KeyValuePanel(
             "summary.json",
@@ -724,6 +756,15 @@ class MainWindow(QMainWindow):
             "direction_change_count": MetricCard("Direction Changes", "", "30度以上"),
             "average_acceleration_m_s2": MetricCard("Average Accel", "m/s2", "平均加速度"),
             "peak_sprint_km_h": MetricCard("Peak Sprint", "km/h", "最高スプリント速度"),
+            "ball_detection_rate": MetricCard("Ball Detection", "", "検出率"),
+            "ball_coverage_rate": MetricCard("Ball Coverage", "", "手動補間を含むカバー率"),
+            "possession_unknown_rate": MetricCard("Possession Unknown", "", "unknown率"),
+            "pass_event_count": MetricCard("Pass Events", "", "候補数"),
+            "pressing_intensity": MetricCard("Pressing", "", "平均強度"),
+            "player_track_count": MetricCard("Player Tracks", "", "標準化track数"),
+            "average_players_per_frame": MetricCard("Players / Frame", "", "平均検出人数"),
+            "bad_track_rate": MetricCard("Bad Track Rate", "", "品質bad率"),
+            "team_unknown_rate": MetricCard("Team Unknown Rate", "", "team_label unknown率"),
         }
         self.comparison_cards = {
             "raw_total_frames": SummaryCard("raw frames"),
@@ -759,6 +800,12 @@ class MainWindow(QMainWindow):
                 ("zone_transition_json", "zone_transition.json"),
                 ("movement_network_json", "movement_network.json"),
                 ("clips_manifest_json", "clips_manifest.json"),
+                ("ball_annotations_csv", "ball_annotations.csv"),
+                ("ball_autotrack_report_json", "ball_autotrack_report.json"),
+                ("ball_interpolation_report_json", "ball_interpolation_report.json"),
+                ("players_tracks_standardized_csv", "players_tracks_standardized.csv"),
+                ("player_track_quality_report_json", "player_track_quality_report.json"),
+                ("tracking_evaluation_report_json", "tracking_evaluation_report.json"),
             ],
         )
 
@@ -778,6 +825,15 @@ class MainWindow(QMainWindow):
             "acceleration_graph_png": ImagePreviewWidget("Acceleration Graph"),
             "movement_network_png": ImagePreviewWidget("Movement Network"),
             "zone_transition_png": ImagePreviewWidget("Zone Transition"),
+            "ball_trajectory_png": ImagePreviewWidget("Ball Trajectory"),
+            "possession_graph_png": ImagePreviewWidget("Possession Graph"),
+            "pass_network_png": ImagePreviewWidget("Pass Network"),
+            "formation_map_png": ImagePreviewWidget("Formation Map"),
+            "pressing_graph_png": ImagePreviewWidget("Pressing Graph"),
+            "all_players_trajectory_png": ImagePreviewWidget("All Players Trajectory"),
+            "team_trajectories_png": ImagePreviewWidget("Team Trajectories"),
+            "player_track_quality_png": ImagePreviewWidget("Player Track Quality"),
+            "player_presence_timeline_png": ImagePreviewWidget("Player Presence Timeline"),
         }
         for key in [
             "pitch_trajectory_png",
@@ -789,6 +845,15 @@ class MainWindow(QMainWindow):
             "movement_network_png",
             "acceleration_graph_png",
             "zone_transition_png",
+            "ball_trajectory_png",
+            "possession_graph_png",
+            "pass_network_png",
+            "formation_map_png",
+            "pressing_graph_png",
+            "all_players_trajectory_png",
+            "team_trajectories_png",
+            "player_track_quality_png",
+            "player_presence_timeline_png",
         ]:
             self.result_image_previews[key].image_label.setMinimumSize(540, 320)
 
@@ -842,6 +907,25 @@ class MainWindow(QMainWindow):
         movement_layout.addWidget(self.result_image_previews["direction_map_png"], 1, 0)
         movement_layout.addWidget(self.result_image_previews["activity_timeline_png"], 1, 1, 1, 2)
 
+        match_box = QGroupBox("Match Analysis Summary")
+        match_layout = QGridLayout(match_box)
+        for index, key in enumerate(["ball_detection_rate", "ball_coverage_rate", "possession_unknown_rate", "pass_event_count", "pressing_intensity"]):
+            match_layout.addWidget(self.result_cards[key], 0, index)
+        match_layout.addWidget(self.result_image_previews["ball_trajectory_png"], 1, 0)
+        match_layout.addWidget(self.result_image_previews["possession_graph_png"], 1, 1)
+        match_layout.addWidget(self.result_image_previews["pass_network_png"], 1, 2)
+        match_layout.addWidget(self.result_image_previews["formation_map_png"], 2, 0)
+        match_layout.addWidget(self.result_image_previews["pressing_graph_png"], 2, 1)
+
+        multi_player_box = QGroupBox("Multi Player Tracking")
+        multi_player_layout = QGridLayout(multi_player_box)
+        for index, key in enumerate(["player_track_count", "average_players_per_frame", "bad_track_rate", "team_unknown_rate"]):
+            multi_player_layout.addWidget(self.result_cards[key], 0, index)
+        multi_player_layout.addWidget(self.result_image_previews["all_players_trajectory_png"], 1, 0)
+        multi_player_layout.addWidget(self.result_image_previews["team_trajectories_png"], 1, 1)
+        multi_player_layout.addWidget(self.result_image_previews["player_track_quality_png"], 2, 0)
+        multi_player_layout.addWidget(self.result_image_previews["player_presence_timeline_png"], 2, 1)
+
         validation_box = QGroupBox("Validation")
         validation_layout = QGridLayout(validation_box)
         for index, key in enumerate(["validation_status", "tracking_success_rate", "lost_frame_count", "total_processed_frames"]):
@@ -874,6 +958,8 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(speed_box)
         content_layout.addWidget(movement_box)
         content_layout.addWidget(position_box)
+        content_layout.addWidget(match_box)
+        content_layout.addWidget(multi_player_box)
         content_layout.addWidget(zone_box)
         content_layout.addWidget(validation_box)
         content_layout.addWidget(support_box)
@@ -916,6 +1002,17 @@ class MainWindow(QMainWindow):
         if self.copy_video_check.isChecked():
             command.append("--copy-video")
         self.run_command(command, on_success=lambda: self.load_project_by_ref(self.project_root / "projects" / name))
+
+    def run_video_probe(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "video_probe.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        self.run_command(command, on_success=self.reload_current_project)
 
     def open_selected_project(self) -> None:
         project_dir = self.project_combo.currentData()
@@ -1210,6 +1307,7 @@ class MainWindow(QMainWindow):
     def run_tracking(self) -> None:
         if not self.require_project():
             return
+        preset_name = self.tracking_preset_combo.currentText().strip()
         command = python_script_command(
             self.python_executable,
             "run_tracker.py",
@@ -1219,14 +1317,6 @@ class MainWindow(QMainWindow):
             self.model_combo.currentText().strip() or "yolov8n.pt",
             "--device",
             self.device_combo.currentText(),
-            "--tracker",
-            self.tracker_combo.currentText().strip() or "bytetrack.yaml",
-            "--imgsz",
-            str(self.imgsz_spin.value()),
-            "--conf",
-            f"{self.conf_spin.value():.2f}",
-            "--iou",
-            f"{self.iou_spin.value():.2f}",
             "--target-team",
             self.target_team_combo.currentText(),
             "--min-target-score",
@@ -1234,18 +1324,32 @@ class MainWindow(QMainWindow):
             "--start-frame",
             str(self.start_frame_spin.value()),
         )
+        if preset_name:
+            command.extend(["--preset", preset_name])
+        else:
+            command.extend([
+                "--tracker",
+                self.tracker_combo.currentText().strip() or "bytetrack.yaml",
+                "--imgsz",
+                str(self.imgsz_spin.value()),
+                "--conf",
+                f"{self.conf_spin.value():.2f}",
+                "--iou",
+                f"{self.iou_spin.value():.2f}",
+            ])
         if self.max_pixel_jump_spin.value() > 0:
             command.extend(["--max-pixel-jump", str(self.max_pixel_jump_spin.value())])
         if not self.referee_filter_check.isChecked():
             command.append("--disable-referee-filter")
         if not self.team_filter_check.isChecked():
             command.append("--disable-team-filter")
-        if self.strict_target_lock_check.isChecked():
-            command.append("--strict-target-lock")
-        else:
-            command.append("--no-strict-target-lock")
-        if not self.debug_frames_check.isChecked():
-            command.append("--disable-debug-frames")
+        if not preset_name:
+            if self.strict_target_lock_check.isChecked():
+                command.append("--strict-target-lock")
+            else:
+                command.append("--no-strict-target-lock")
+            if not self.debug_frames_check.isChecked():
+                command.append("--disable-debug-frames")
         if self.max_frames_spin.value() > 0:
             command.extend(["--max-frames", str(self.max_frames_spin.value())])
         run_name = self.current_tracking_run_name()
@@ -1431,6 +1535,91 @@ class MainWindow(QMainWindow):
             str(self.interpolation_max_gap_spin.value()),
             "--smooth-window",
             str(self.interpolation_smooth_window_spin.value()),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+
+    def run_match_analysis(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "analyze_match.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_ball_annotation(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "annotate_ball.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_ball_track_generation(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "detect_ball.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_match_validation(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "validate_match_analysis.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_standardize_players(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "standardize_all_tracks.py",
+            "--project",
+            str(self.current_project_dir),
+        )
+        run_name = self.current_analysis_run_name()
+        if run_name:
+            command.extend(["--run-name", run_name])
+        self.run_command(command, on_success=self.reload_current_project)
+
+    def run_tracking_evaluation(self) -> None:
+        if not self.require_project():
+            return
+        command = python_script_command(
+            self.python_executable,
+            "evaluate_tracking.py",
+            "--project",
+            str(self.current_project_dir),
         )
         run_name = self.current_analysis_run_name()
         if run_name:
@@ -1726,6 +1915,7 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
         if project:
             frame_size = f"{project.get('frame_width', '-')} x {project.get('frame_height', '-')}"
             video_name = Path(str(project.get("video_path") or "")).name
+            is_8k = int(project.get("frame_width") or 0) >= 7000 or int(project.get("frame_height") or 0) >= 4000
             self.project_overview.set_values(
                 {
                     "video_filename": video_name,
@@ -1733,6 +1923,7 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                     "frame_size": frame_size,
                     "duration": self._format_project_duration(project),
                     "current_run": self.current_tracking_run_name() or "project root",
+                    "8k_hint": "Use yolov8s+, imgsz 1920/2560, conf 0.05, botsort" if is_8k else "-",
                 }
             )
             self.project_json_view.setPlainText(json.dumps(project, ensure_ascii=False, indent=2))
@@ -2014,6 +2205,31 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "position_stability.json",
             missing_ok=True,
         )
+        match_analysis_report_json = self._read_json_safely(
+            paths["match_analysis_report_json"],
+            "match_analysis_report.json",
+            missing_ok=True,
+        )
+        ball_interpolation_report_json = self._read_json_safely(
+            paths["ball_interpolation_report_json"],
+            "ball_interpolation_report.json",
+            missing_ok=True,
+        )
+        players_tracks_report_json = self._read_json_safely(
+            paths["players_tracks_report_json"],
+            "players_tracks_report.json",
+            missing_ok=True,
+        )
+        player_track_quality_report_json = self._read_json_safely(
+            paths["player_track_quality_report_json"],
+            "player_track_quality_report.json",
+            missing_ok=True,
+        )
+        tracking_evaluation_report_json = self._read_json_safely(
+            paths["tracking_evaluation_report_json"],
+            "tracking_evaluation_report.json",
+            missing_ok=True,
+        )
         validation_report_json = self._read_json_safely(
             paths["validation_report_json"],
             "validation_report.json",
@@ -2076,6 +2292,18 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "direction_change_count": summary_json.get("direction_change_count"),
             "average_acceleration_m_s2": summary_json.get("average_acceleration_m_s2"),
             "peak_sprint_km_h": summary_json.get("peak_sprint_km_h") or speed_profile_json.get("max_speed_km_h"),
+            "ball_detection_rate": (match_analysis_report_json.get("ball_detection") or {}).get("detection_rate"),
+            "ball_coverage_rate": ball_interpolation_report_json.get("coverage_rate")
+            or (match_analysis_report_json.get("ball_interpolation") or {}).get("coverage_rate"),
+            "possession_unknown_rate": (match_analysis_report_json.get("possession") or {}).get("unknown_rate"),
+            "pass_event_count": (match_analysis_report_json.get("passes") or {}).get("pass_event_count"),
+            "pressing_intensity": (match_analysis_report_json.get("pressing") or {}).get("average_pressing_intensity"),
+            "player_track_count": players_tracks_report_json.get("track_count")
+            or (tracking_evaluation_report_json.get("summary") or {}).get("track_count"),
+            "average_players_per_frame": (tracking_evaluation_report_json.get("summary") or {}).get("average_players_per_frame"),
+            "bad_track_rate": player_track_quality_report_json.get("bad_rate")
+            or ((match_analysis_report_json.get("player_tracks") or {}).get("quality") or {}).get("bad_rate"),
+            "team_unknown_rate": players_tracks_report_json.get("team_unknown_rate"),
         }
         for key in list(self.result_cards.keys()):
             self._safe_set_card_value(self.result_cards, key, card_values.get(key))
@@ -2134,6 +2362,12 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
                 if paths["role_classification_report_json"].exists()
                 else "未生成",
                 "clips_manifest_json": "あり" if paths["clips_manifest_json"].exists() else "未生成",
+                "ball_annotations_csv": "あり" if paths["ball_annotations_csv"].exists() else "未生成",
+                "ball_autotrack_report_json": "あり" if paths["ball_autotrack_report_json"].exists() else "未生成",
+                "ball_interpolation_report_json": "あり" if paths["ball_interpolation_report_json"].exists() else "未生成",
+                "players_tracks_standardized_csv": "あり" if paths["players_tracks_standardized_csv"].exists() else "未生成",
+                "player_track_quality_report_json": "あり" if paths["player_track_quality_report_json"].exists() else "未生成",
+                "tracking_evaluation_report_json": "あり" if paths["tracking_evaluation_report_json"].exists() else "未生成",
                 "pitch_calibration_overlay_png": "あり"
                 if paths["pitch_calibration_overlay_png"].exists()
                 else "未生成",
@@ -2191,6 +2425,39 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             "acceleration_graph_png",
             "zone_transition_png",
             "summary_json",
+            "ball_tracks_csv",
+            "ball_tracks_corrected_csv",
+            "ball_annotations_csv",
+            "ball_autotrack_report_json",
+            "ball_interpolation_report_json",
+            "players_tracks_standardized_csv",
+            "players_tracks_report_json",
+            "player_track_quality_csv",
+            "player_track_quality_report_json",
+            "tracking_evaluation_report_json",
+            "tracking_evaluation_md",
+            "match_analysis_evaluation_report_json",
+            "match_analysis_evaluation_md",
+            "event_alignment_csv",
+            "event_alignment_report_json",
+            "possession_timeline_csv",
+            "pass_events_csv",
+            "team_shape_timeline_csv",
+            "pressing_timeline_csv",
+            "offside_line_timeline_csv",
+            "match_analysis_report_json",
+            "match_analysis_report_md",
+            "match_validation_report_json",
+            "match_validation_report_md",
+            "ball_trajectory_png",
+            "possession_graph_png",
+            "pass_network_png",
+            "formation_map_png",
+            "pressing_graph_png",
+            "all_players_trajectory_png",
+            "team_trajectories_png",
+            "player_track_quality_png",
+            "player_presence_timeline_png",
         ]
         for key in file_keys:
             path = paths[key]
@@ -2327,6 +2594,7 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             self.create_project_button,
             self.open_project_button,
             self.open_project_json_button,
+            self.video_probe_button,
             self.run_tracking_button,
             self.run_calibration_button,
             self.add_calibration_point_button,
@@ -2337,6 +2605,12 @@ print(json.dumps(data, ensure_ascii=False, indent=2))
             self.run_analysis_report_button,
             self.run_clips_button,
             self.run_analysis_button,
+            self.run_ball_annotation_button,
+            self.run_ball_track_button,
+            self.run_standardize_players_button,
+            self.run_tracking_evaluation_button,
+            self.run_match_analysis_button,
+            self.run_match_validation_button,
             self.environment_run_button,
         ]:
             button.setEnabled(not running)

@@ -465,6 +465,89 @@ def save_warp_preview(
     cv2.imwrite(str(output_path), warped)
 
 
+def create_calibration_from_points(
+    video_path: str | Path,
+    output_path: str | Path,
+    frame_index: int,
+    pitch_width_m: float,
+    pitch_height_m: float,
+    image_points: list[list[float]],
+    world_points: list[list[float]] | None = None,
+    point_labels: list[str] | None = None,
+    use_ransac: bool = True,
+    ransac_threshold_px: float = 5.0,
+    coordinate_direction: str = "x_left_goal_to_right_goal_y_top_to_bottom",
+    pitch_orientation: str = "left_goal_x0_right_goal_xmax",
+    left_goal_label: str = "left_goal",
+    right_goal_label: str = "right_goal",
+    overlay_path: str | Path | None = None,
+    warp_preview_path: str | Path | None = None,
+) -> PitchCalibration:
+    if pitch_width_m <= 0 or pitch_height_m <= 0:
+        raise AppError("pitch_width_m と pitch_height_m は正の数で指定してください。")
+    if len(image_points) < 4:
+        raise AppError("キャリブレーションには最低4点が必要です。")
+
+    if point_labels:
+        resolved_world_points = world_points or world_points_from_labels(point_labels, pitch_width_m, pitch_height_m)
+    else:
+        resolved_world_points = world_points or default_corner_world_points(pitch_width_m, pitch_height_m)
+    if point_labels:
+        resolved_labels = labels_for_world_points(resolved_world_points, point_labels)
+    elif world_points is None:
+        resolved_labels = DEFAULT_CORNER_POINT_LABELS.copy()
+    else:
+        resolved_labels = [f"point_{index}" for index in range(1, len(resolved_world_points) + 1)]
+    if len(image_points) != len(resolved_world_points):
+        raise AppError("image_points と world_points の点数が一致していません。")
+    if len(resolved_labels) != len(resolved_world_points):
+        raise AppError("point_labels と world_points の点数が一致していません。")
+
+    frame = load_frame_for_calibration(video_path, frame_index)
+    result = compute_homography(image_points, resolved_world_points, use_ransac, ransac_threshold_px)
+
+    overlay_text = str(overlay_path) if overlay_path else None
+    warp_text = str(warp_preview_path) if warp_preview_path else None
+    if overlay_path:
+        save_calibration_overlay(
+            frame,
+            image_points,
+            result["projected_image_points"],
+            resolved_labels,
+            result["reprojection_errors"],
+            overlay_path,
+        )
+    if warp_preview_path:
+        save_warp_preview(frame, result["homography_matrix"], pitch_width_m, pitch_height_m, warp_preview_path)
+
+    calibration = PitchCalibration(
+        image_points=image_points,
+        world_points=resolved_world_points,
+        homography_matrix=result["homography_matrix"],
+        pitch_width_m=float(pitch_width_m),
+        pitch_height_m=float(pitch_height_m),
+        calibration_frame_index=int(frame_index),
+        point_labels=resolved_labels,
+        reprojection_error_mean=float(result["reprojection_error_mean"]),
+        reprojection_error_max=float(result["reprojection_error_max"]),
+        reprojection_errors=[float(value) for value in result["reprojection_errors"]],
+        calibration_quality=str(result["calibration_quality"]),
+        used_ransac=bool(result["used_ransac"]),
+        inlier_count=int(result["inlier_count"]),
+        outlier_count=int(result["outlier_count"]),
+        inlier_mask=[bool(value) for value in result["inlier_mask"]],
+        coordinate_direction=coordinate_direction,
+        pitch_orientation=pitch_orientation,
+        left_goal_label=left_goal_label,
+        right_goal_label=right_goal_label,
+        overlay_path=overlay_text,
+        warp_preview_path=warp_text,
+    )
+    ensure_parent_dir(output_path)
+    save_json(output_path, asdict(calibration))
+    return calibration
+
+
 def create_calibration(
     video_path: str | Path,
     output_path: str | Path,

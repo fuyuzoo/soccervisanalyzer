@@ -198,6 +198,8 @@ class TargetPlayerTracker:
         max_meter_jump: float | None = None,
         strict_target_lock: bool = False,
         min_target_score: float = 0.45,
+        initial_roi_match_mode: str = "auto",
+        initial_roi_max_distance_px: float | None = None,
         homography_matrix: list[list[float]] | None = None,
         sam_mask_provider=None,
         sam_weight: float = 0.0,
@@ -214,6 +216,8 @@ class TargetPlayerTracker:
         self.max_meter_jump = max_meter_jump
         self.strict_target_lock = strict_target_lock
         self.min_target_score = min_target_score
+        self.initial_roi_match_mode = initial_roi_match_mode if initial_roi_match_mode in {"iou", "center", "nearest", "auto"} else "auto"
+        self.initial_roi_max_distance_px = initial_roi_max_distance_px
         self.homography_matrix = homography_matrix
         self.sam_mask_provider = sam_mask_provider
         self.sam_weight = float(max(0.0, min(1.0, sam_weight)))
@@ -229,6 +233,58 @@ class TargetPlayerTracker:
         self.target_profile: dict | None = None
         self.last_candidates: list[ScoredCandidate] = []
 
+    def _point_inside_bbox(self, point: tuple[float, float], bbox: tuple[float, float, float, float]) -> bool:
+        x, y = point
+        x1, y1, x2, y2 = bbox
+        return x1 <= x <= x2 and y1 <= y <= y2
+
+    def _select_initial_detection(
+        self,
+        detections: list[Detection],
+        roi: tuple[int, int, int, int],
+    ) -> tuple[Detection | None, dict]:
+        roi_bbox = roi_to_xyxy(roi)
+        roi_center = bbox_center(roi_bbox)
+        max_distance = float(self.initial_roi_max_distance_px or 0.0)
+        metrics = []
+        for detection in detections:
+            det_center = bbox_center(detection.bbox)
+            distance = float(math.hypot(det_center[0] - roi_center[0], det_center[1] - roi_center[1]))
+            iou_value = bbox_iou(detection.bbox, roi_bbox)
+            roi_center_in_bbox = self._point_inside_bbox(roi_center, detection.bbox)
+            bbox_center_in_roi = self._point_inside_bbox(det_center, roi_bbox)
+            center_match = roi_center_in_bbox or bbox_center_in_roi
+            distance_match = max_distance > 0.0 and distance <= max_distance
+            mode = self.initial_roi_match_mode
+            if mode == "iou":
+                valid = iou_value > 0.0
+                score = (iou_value, -distance)
+            elif mode == "center":
+                valid = center_match or iou_value > 0.0
+                score = (1.0 if center_match else 0.0, iou_value, -distance)
+            elif mode == "nearest":
+                valid = distance_match
+                score = (-distance, iou_value)
+            else:
+                valid = iou_value > 0.0 or center_match or distance_match
+                score = (1.0 if iou_value > 0.0 else 0.0, 1.0 if center_match else 0.0, 1.0 if distance_match else 0.0, iou_value, -distance)
+            metrics.append(
+                {
+                    "detection": detection,
+                    "valid": valid,
+                    "score": score,
+                    "iou": iou_value,
+                    "distance_px": distance,
+                    "roi_center_in_bbox": roi_center_in_bbox,
+                    "bbox_center_in_roi": bbox_center_in_roi,
+                }
+            )
+        valid_metrics = [item for item in metrics if item["valid"]]
+        if not valid_metrics:
+            return None, {"roi_bbox": roi_bbox, "metrics": metrics}
+        best = max(valid_metrics, key=lambda item: item["score"])
+        return best["detection"], {"roi_bbox": roi_bbox, "metrics": metrics, "best": best}
+
     def initialize(
         self,
         frame,
@@ -242,13 +298,17 @@ class TargetPlayerTracker:
                 "最初のフレームで人物を検出できませんでした。\n"
                 "開始フレーム、ROI、--conf の値、または動画の明るさを確認してください。"
             )
-        roi_bbox = roi_to_xyxy(roi)
-        best = max(detections, key=lambda det: bbox_iou(det.bbox, roi_bbox))
-        best_iou = bbox_iou(best.bbox, roi_bbox)
-        if best_iou <= 0.0:
+        best, match_debug = self._select_initial_detection(detections, roi)
+        if best is None:
+            best_distance = None
+            metrics = match_debug.get("metrics", [])
+            if metrics:
+                best_distance = min(float(item["distance_px"]) for item in metrics)
+            detail = f"mode={self.initial_roi_match_mode}, max_distance_px={self.initial_roi_max_distance_px}, nearest_distance_px={best_distance}"
             raise AppError(
-                "選択したROIと重なる人物検出がありませんでした。\n"
-                "対象選手全体を囲むように選択し直すか、--conf を少し下げてください。"
+                "No person detection matched the selected ROI.\n"
+                "Check ROI coordinates, start frame, --conf, --imgsz, and model.\n"
+                f"Initial ROI matching detail: {detail}"
             )
         self.target_track_id = best.track_id
         self.last_foot = best.foot

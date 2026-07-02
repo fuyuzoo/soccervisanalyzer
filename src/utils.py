@@ -6,8 +6,12 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
-import cv2
 import numpy as np
+
+try:
+    import cv2
+except ModuleNotFoundError:
+    cv2 = None
 
 
 class AppError(Exception):
@@ -107,6 +111,14 @@ def transform_points_homography(
     h = np.asarray(homography_matrix, dtype=np.float64)
     if h.shape != (3, 3):
         raise AppError("homography_matrix の形が不正です。calibrate_pitch.py を再実行してください。")
+    if cv2 is None:
+        pts_flat = np.asarray(points_xy, dtype=np.float64).reshape(-1, 2)
+        ones = np.ones((pts_flat.shape[0], 1), dtype=np.float64)
+        homogeneous = np.concatenate([pts_flat, ones], axis=1)
+        transformed = homogeneous @ h.T
+        denom = transformed[:, 2:3]
+        denom[denom == 0] = np.nan
+        return (transformed[:, :2] / denom).astype(np.float32)
     pts = np.asarray(points_xy, dtype=np.float32).reshape(-1, 1, 2)
     transformed = cv2.perspectiveTransform(pts, h)
     return transformed.reshape(-1, 2)

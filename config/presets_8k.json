@@ -1,0 +1,34 @@
+{
+  "quick_test_300": {
+    "max_frames": 300,
+    "imgsz": 1280,
+    "conf": 0.15,
+    "iou": 0.7,
+    "tracker": "botsort.yaml",
+    "strict_target_lock": true
+  },
+  "quality_test_600": {
+    "max_frames": 600,
+    "imgsz": 1920,
+    "conf": 0.12,
+    "iou": 0.7,
+    "tracker": "botsort.yaml",
+    "strict_target_lock": true
+  },
+  "high_quality_1200": {
+    "max_frames": 1200,
+    "imgsz": 2560,
+    "conf": 0.1,
+    "iou": 0.75,
+    "tracker": "botsort.yaml",
+    "strict_target_lock": true
+  },
+  "full_run_safe": {
+    "imgsz": 1920,
+    "conf": 0.12,
+    "iou": 0.7,
+    "tracker": "botsort.yaml",
+    "strict_target_lock": true,
+    "save_debug_frames": false
+  }
+}

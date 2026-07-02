@@ -10,15 +10,18 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGroupBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QComboBox,
     QPushButton,
     QPlainTextEdit,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid as is_qt_object_valid
 
 from src.pitch_calibration import (
     DEFAULT_PITCH_HEIGHT_M,
@@ -83,6 +86,169 @@ class StatusLabel(QLabel):
             self.setProperty("state", "neutral")
         self.style().unpolish(self)
         self.style().polish(self)
+
+
+class StatusBadge(StatusLabel):
+    def __init__(self, text: str = "未確認") -> None:
+        super().__init__(text)
+        self.setObjectName("statusBadge")
+
+    def set_state(self, state: str, text: str | None = None) -> None:
+        state = (state or "unknown").lower()
+        if state == "error":
+            css_state = "bad"
+            default = "ERROR"
+        elif state == "warning":
+            css_state = "neutral"
+            default = "WARNING"
+        elif state == "ok":
+            css_state = "ok"
+            default = "OK"
+        else:
+            css_state = "neutral"
+            default = "UNKNOWN"
+        self.setText(text or default)
+        self.setProperty("state", css_state)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class SectionHeader(QWidget):
+    def __init__(self, title: str, eyebrow: str = "") -> None:
+        super().__init__()
+        self.eyebrow_label = QLabel(eyebrow)
+        self.eyebrow_label.setObjectName("sectionEyebrow")
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("sectionTitle")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 6)
+        layout.setSpacing(2)
+        if eyebrow:
+            layout.addWidget(self.eyebrow_label)
+        layout.addWidget(self.title_label)
+
+
+class CardWidget(QFrame):
+    def __init__(self, title: str = "") -> None:
+        super().__init__()
+        self.setObjectName("cardWidget")
+        self.body_layout = QVBoxLayout(self)
+        self.body_layout.setContentsMargins(12, 12, 12, 12)
+        self.body_layout.setSpacing(10)
+        if title:
+            self.body_layout.addWidget(SectionHeader(title))
+
+    def addWidget(self, widget: QWidget, stretch: int = 0) -> None:
+        self.body_layout.addWidget(widget, stretch)
+
+    def addLayout(self, layout) -> None:
+        self.body_layout.addLayout(layout)
+
+
+class MetricCard(QFrame):
+    def __init__(self, title: str, unit: str = "", subtitle: str = "") -> None:
+        super().__init__()
+        self.unit = unit
+        self.setObjectName("metricCard")
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("metricTitle")
+        self.value_label = QLabel("未生成")
+        self.value_label.setObjectName("metricValue")
+        self.value_label.setWordWrap(True)
+        self.subtitle_label = QLabel(subtitle)
+        self.subtitle_label.setObjectName("metricSubtitle")
+        self.subtitle_label.setWordWrap(True)
+        self.status_badge = StatusBadge("")
+        self.status_badge.hide()
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addWidget(self.title_label, 1)
+        header.addWidget(self.status_badge)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(6)
+        layout.addLayout(header)
+        layout.addWidget(self.value_label)
+        layout.addWidget(self.subtitle_label)
+
+    def set_value(self, value: Any, status: str | None = None, subtitle: str | None = None) -> None:
+        if not self._is_alive():
+            return
+        if value is None or value == "":
+            text = "未生成"
+        elif isinstance(value, float):
+            text = f"{value:.2f}"
+        else:
+            text = str(value)
+        if self.unit and text != "未生成":
+            text = f"{text} {self.unit}"
+        try:
+            self.value_label.setText(text)
+            if subtitle is not None:
+                self.subtitle_label.setText(subtitle)
+            if status:
+                self.status_badge.set_state(status)
+                self.status_badge.show()
+            else:
+                self.status_badge.hide()
+        except RuntimeError:
+            return
+
+    def _is_alive(self) -> bool:
+        try:
+            return (
+                is_qt_object_valid(self)
+                and is_qt_object_valid(self.value_label)
+                and is_qt_object_valid(self.subtitle_label)
+                and is_qt_object_valid(self.status_badge)
+            )
+        except RuntimeError:
+            return False
+
+
+class ImageGrid(QGroupBox):
+    def __init__(self, title: str, columns: int = 2) -> None:
+        super().__init__(title)
+        self.columns = max(1, columns)
+        self.previews: dict[str, ImagePreviewWidget] = {}
+        self.grid = QGridLayout(self)
+        self.grid.setSpacing(10)
+
+    def set_images(self, images: list[tuple[str, str]]) -> dict[str, ImagePreviewWidget]:
+        self.previews.clear()
+        for index, (key, title) in enumerate(images):
+            preview = ImagePreviewWidget(title)
+            self.previews[key] = preview
+            self.grid.addWidget(preview, index // self.columns, index % self.columns)
+        return self.previews
+
+
+class RunSelectorBar(QWidget):
+    def __init__(self, label: str = "Run") -> None:
+        super().__init__()
+        self.reload_button = QPushButton("再読み込み")
+        self.run_combo = QComboBox()
+        self.project_button = QPushButton("project")
+        self.outputs_button = QPushButton("outputs")
+        self.cache_button = QPushButton("cache")
+        self.clips_button = QPushButton("clips")
+        self.run_button = QPushButton("run")
+        self.video_button = QPushButton("video")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(self.reload_button)
+        layout.addWidget(QLabel(label))
+        layout.addWidget(self.run_combo, 1)
+        layout.addWidget(self.project_button)
+        layout.addWidget(self.outputs_button)
+        layout.addWidget(self.cache_button)
+        layout.addWidget(self.clips_button)
+        layout.addWidget(self.run_button)
+        layout.addWidget(self.video_button)
 
 
 class KeyValuePanel(QGroupBox):
