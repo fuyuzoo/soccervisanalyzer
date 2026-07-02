@@ -638,15 +638,47 @@ OpenAPI docs:
 
 ### Response format
 
-すべてのAPIは基本的に以下の形を返します。
+すべてのJSON APIは以下の4キーに統一します。`job_id` はtop-levelではなく `data.job_id` に入ります。
+
+Success:
 
 ```json
 {
   "success": true,
   "message": "...",
   "data": {},
-  "error": null,
-  "job_id": "..."
+  "error": null
+}
+```
+
+Error:
+
+```json
+{
+  "success": false,
+  "message": "...",
+  "data": null,
+  "error": {
+    "code": "...",
+    "detail": "...",
+    "hint": "..."
+  }
+}
+```
+
+Job開始レスポンス例:
+
+```json
+{
+  "success": true,
+  "message": "Tracking job started.",
+  "data": {
+    "job_id": "abc123",
+    "type": "run/tracking",
+    "status": "queued",
+    "progress": 0.0
+  },
+  "error": null
 }
 ```
 
@@ -662,24 +694,59 @@ OpenAPI docs:
 | POST | `/run/analyze` | player analysis job開始 |
 | POST | `/run/validate` | validation job開始 |
 | POST | `/run/match-analysis` | match analysis job開始 |
-| GET | `/run/status` | job状態取得 |
+| GET | `/run/status` | job状態取得。互換用 |
+| GET | `/jobs/{job_id}` | job状態取得 |
+| GET | `/jobs/{job_id}/log` | stdout/stderr tail取得 |
+| POST | `/jobs/{job_id}/cancel` | 実行中jobのcancel |
 | GET/POST | `/outputs/list` | outputs配下のファイル一覧 |
-
 | GET | `/runs/{run_name}/frames/{frame_index}/detections?project=...` | フレームごとの検出結果JSON |
 | GET | `/runs/{run_name}/frames/{frame_index}/summary?project=...` | フレーム概要、人数、ball/possession概要 |
 | GET | `/runs/{run_name}/frames/{frame_index}/overlay?project=...` | bbox/identity描画済みフレーム画像 |
 | GET | `/runs/{run_name}/identities?project=...` | identity / tracklet割当一覧 |
+| GET | `/runs/{run_name}/tracklets?project=...` | tracklet summary一覧 |
+| GET | `/runs/{run_name}/tracklets/{track_id}?project=...` | tracklet詳細 |
+| GET | `/runs/{run_name}/tracklets/{track_id}/crops?project=...` | tracklet代表crop一覧 |
+| GET | `/runs/{run_name}/tracklets/contact-sheet?project=...` | tracklet contact sheet画像/パス |
 | POST | `/runs/{run_name}/identities/create` | 選手identity作成 |
 | POST | `/runs/{run_name}/tracklets/assign` | trackletをidentityへ割当 |
 | POST | `/runs/{run_name}/tracklets/unassign` | tracklet割当解除 |
 | POST | `/runs/{run_name}/tracklets/merge` | 複数trackletを同一identityへmerge記録 |
 | POST | `/runs/{run_name}/tracklets/split` | tracklet split履歴を記録 |
 | GET/POST | `/runs/{run_name}/selected-players` | single/multi/team/all解析対象の保存 |
+| POST | `/run/build-tracklet-summary` | tracklet summary/crops/contact sheet生成job開始 |
 | POST | `/run/standardize-tracks` | all_tracks標準化job開始 |
 | POST | `/run/reid-extract` | ReID embedding抽出job開始 |
 | GET | `/runs/{run_name}/reid/merge-candidates?project=...` | ReID同一人物候補一覧 |
 | POST | `/run/validate-match-analysis` | match analysis検証job開始 |
 | POST | `/run/validate-identity` | identity割当検証job開始 |
+
+
+### Job status contract
+
+`/jobs/{job_id}` と `/run/status?job_id=...` は同じjob情報を返します。C#側は1秒程度の間隔でpollingし、`status` が `completed`, `failed`, `cancelled` のいずれかになったら終了扱いにします。
+
+```json
+{
+  "job_id": "abc123",
+  "type": "run/tracking",
+  "name": "run/tracking",
+  "status": "running",
+  "progress": 0.33,
+  "current_frame": 100,
+  "total_frames": 300,
+  "started_at": "2026-07-03T10:00:00+00:00",
+  "ended_at": null,
+  "elapsed_sec": 12.4,
+  "command": [".venv/Scripts/python.exe", "run_tracker.py", "..."],
+  "return_code": null,
+  "stdout_path": "logs/backend_jobs/abc123.stdout.log",
+  "stderr_path": "logs/backend_jobs/abc123.stderr.log",
+  "log_tail": ["[INFO] 処理中: 100 frames / lost=33"],
+  "error_message": null
+}
+```
+
+`progress/current_frame/total_frames` はCLI stdoutの進捗ログや `--max-frames` から推定します。不明な処理では `null` になることがあります。
 
 ### Frame / identity data for C#
 
@@ -809,12 +876,221 @@ curl -X POST http://127.0.0.1:8765/run/match-analysis `
   -d '{"project":"projects/match_8k_001","run_name":"quick_test_300","max_possession_distance_m":12}'
 ```
 
+
+Job status:
+
+```powershell
+curl "http://127.0.0.1:8765/jobs/YOUR_JOB_ID"
+```
+
+Job log tail:
+
+```powershell
+curl "http://127.0.0.1:8765/jobs/YOUR_JOB_ID/log?max_lines=100"
+```
+
+Cancel job:
+
+```powershell
+curl -X POST "http://127.0.0.1:8765/jobs/YOUR_JOB_ID/cancel"
+```
+
+Frame detections:
+
+```powershell
+curl "http://127.0.0.1:8765/runs/quick_test_300/frames/5760/detections?project=projects/match_8k_001"
+```
+
+Overlay image path:
+
+```powershell
+curl "http://127.0.0.1:8765/runs/quick_test_300/frames/5760/overlay?project=projects/match_8k_001&return_path=true"
+```
+
+Identity assignment:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/runs/quick_test_300/tracklets/assign `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/match_8k_001","track_id":12,"identity_id":"id_xxxxx","frame_start":0,"frame_end":300,"source":"manual"}'
+```
+
 List outputs:
 
 ```powershell
 curl "http://127.0.0.1:8765/outputs/list?project=projects/match_8k_001&run_name=quick_test_300"
 ```
 
+
+
+### C# tagging workflow
+
+選手タグ付け画面では、まずtracklet summaryを生成してから、C#側で一覧とcrop/contact sheetを表示します。
+
+CLIで事前生成する例:
+
+```powershell
+python build_tracklet_summary.py --project projects/test-002 --run-name quick_test_300_s
+```
+
+API jobで生成する例:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/build-tracklet-summary `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/test-002","run_name":"quick_test_300_s","crop_count":5}'
+```
+
+C#側の基本フロー:
+
+1. `GET /runs/{run}/tracklets?project=...` でtracklet一覧を取得
+2. `GET /runs/{run}/tracklets/contact-sheet?project=...&return_path=true` で一覧画像を表示
+3. 必要に応じて `GET /runs/{run}/tracklets/{track_id}/crops?project=...` で代表cropを表示
+4. ユーザーが選手名/背番号を入力
+5. `POST /runs/{run}/identities/create` でidentity作成
+6. `POST /runs/{run}/tracklets/assign` でtrackletをidentityへ割当
+
+tracklet summaryの保存先:
+
+- `projects/<name>/runs/<run-name>/cache/tracklet_summary.json`
+- `projects/<name>/runs/<run-name>/outputs/tracklet_contact_sheet.png`
+- `projects/<name>/runs/<run-name>/outputs/tracklet_crops/<track_id>/*.jpg`
+
+tracklet summaryの主なフィールド:
+
+```json
+{
+  "track_id": 12,
+  "frame_start": 100,
+  "frame_end": 340,
+  "frame_count": 211,
+  "duration_sec": 7.0,
+  "team_label": "team_a",
+  "role_label": "player",
+  "average_confidence": 0.82,
+  "average_target_score": 0.61,
+  "bbox_preview": {"frame_index": 220, "x1": 100, "y1": 200, "x2": 160, "y2": 320},
+  "assigned_identity_id": "id_xxxxx",
+  "player_name": "田中",
+  "jersey_number": "10",
+  "warnings": ["short_track", "team_unknown"]
+}
+```
+
+`warnings` はC#側で注意バッジとして表示できます。代表例は `short_track`, `low_confidence`, `team_unknown`, `fragmented` です。
+
+### C# manual tagging workflow
+
+手動タグ付け画面では、tracklet一覧、contact sheet、identity作成、assign、反映確認の順で呼びます。
+
+Tracklet summary生成:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/build-tracklet-summary `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/test-002","run_name":"quick_test_300_s","crop_count":5}'
+```
+
+Tracklet一覧取得:
+
+```powershell
+curl "http://127.0.0.1:8765/runs/quick_test_300_s/tracklets?project=projects/test-002"
+```
+
+Contact sheet取得:
+
+```powershell
+curl "http://127.0.0.1:8765/runs/quick_test_300_s/tracklets/contact-sheet?project=projects/test-002&return_path=true"
+```
+
+Identity作成:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/runs/quick_test_300_s/identities/create `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/test-002","player_name":"Tanaka","jersey_number":"10","team_label":"team_a","role_label":"player"}'
+```
+
+Tracklet assign:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/runs/quick_test_300_s/tracklets/assign `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/test-002","track_id":1,"identity_id":"id_xxxxx","frame_start":5760,"frame_end":6059,"confidence":1.0,"source":"manual"}'
+```
+
+Assign後の確認:
+
+```powershell
+curl "http://127.0.0.1:8765/runs/quick_test_300_s/tracklets/1?project=projects/test-002"
+curl "http://127.0.0.1:8765/runs/quick_test_300_s/frames/5910/detections?project=projects/test-002"
+```
+
+`tracklets` と `frame detections` には以下が反映されます。
+
+- `assigned_identity_id` / `identity_id`
+- `player_name`
+- `jersey_number`
+- `assignment_source`
+- `assignment_confidence`
+
+Selected players保存:
+
+```powershell
+curl -X POST "http://127.0.0.1:8765/runs/quick_test_300_s/selected-players?project=projects/test-002" `
+  -H "Content-Type: application/json" `
+  -d '{"analysis_mode":"single","identity_ids":["id_xxxxx"],"track_ids":[1]}'
+```
+
+Pythonだけで実通し確認する場合:
+
+```powershell
+python test_identity_tagging_workflow.py --project projects/test-002 --run-name quick_test_300_s
+```
+### API実通し確認手順
+
+C#フロントエンド実装前に、Pythonだけでbackend APIの実通し確認ができます。先に別ターミナルでbackendを起動してください。
+
+```powershell
+.\.venv\Scripts\activate
+python -m pip install -r requirements-backend.txt
+python backend_api.py --host 127.0.0.1 --port 8765
+```
+
+既存runを使って、軽い確認だけ行う例です。trackingは実行せず、既存の `all_tracks.csv` / outputs を読みます。
+
+```powershell
+python backend_client_smoke.py `
+  --base-url http://127.0.0.1:8765 `
+  --project projects/test-002 `
+  --run-name quick_test_300_s
+```
+
+確認するAPI:
+
+- `/health`
+- `/projects`
+- `/project/open`
+- `/runs/{run_name}/frames/{frame_index}/detections`
+- `/runs/{run_name}/frames/{frame_index}/overlay?return_path=true`
+- `/runs/{run_name}/identities`
+- `/runs/{run_name}/identities/create`
+- `/runs/{run_name}/tracklets/assign`
+- `/runs/{run_name}/selected-players`
+
+tracking jobも含めて確認したい場合だけ `--run-tracking` を付けます。HTTP経由のtrackingではC#側UXとOpenCV ROI選択が衝突しやすいため、基本は `--target-profile` を渡してください。
+
+```powershell
+python backend_client_smoke.py `
+  --base-url http://127.0.0.1:8765 `
+  --project projects/test-002 `
+  --run-name quick_test_300_s `
+  --run-tracking `
+  --target-profile projects/test-002/runs/baseline/cache/target_profile.json `
+  --max-frames 300
+```
+
+失敗時は `[SMOKE][ERROR] [api-name] ...` の形で、どのAPIで落ちたか表示します。`identities/create` と `tracklets/assign` は実際に `identities.json` を更新するため、テスト用runで実行するのがおすすめです。
 ### C# HttpClient example
 
 ```csharp
@@ -838,14 +1114,16 @@ var trackingPayload = new
 };
 
 var startResponse = await client.PostAsJsonAsync("/run/tracking", trackingPayload);
-var start = await startResponse.Content.ReadFromJsonAsync<ApiResponse<object>>();
-var jobId = start?.job_id;
+var start = await startResponse.Content.ReadFromJsonAsync<ApiResponse<JobStatus>>();
+var jobId = start?.data?.job_id;
 
 while (!string.IsNullOrWhiteSpace(jobId))
 {
     await Task.Delay(1000);
-    var status = await client.GetFromJsonAsync<ApiResponse<JobStatus>>($"/run/status?job_id={jobId}");
-    if (status?.data?.status is "completed" or "failed")
+    var status = await client.GetFromJsonAsync<ApiResponse<JobStatus>>($"/jobs/{jobId}");
+    var job = status?.data;
+    Console.WriteLine($"{job?.status} {job?.progress:P0} frame={job?.current_frame}/{job?.total_frames}");
+    if (job?.status is "completed" or "failed" or "cancelled")
     {
         break;
     }
@@ -856,18 +1134,30 @@ public sealed class ApiResponse<T>
     public bool success { get; set; }
     public string? message { get; set; }
     public T? data { get; set; }
-    public string? error { get; set; }
-    public string? job_id { get; set; }
+    public ApiError? error { get; set; }
+}
+
+public sealed class ApiError
+{
+    public string? code { get; set; }
+    public string? detail { get; set; }
+    public string? hint { get; set; }
 }
 
 public sealed class JobStatus
 {
     public string? job_id { get; set; }
+    public string? type { get; set; }
     public string? status { get; set; }
+    public double? progress { get; set; }
+    public int? current_frame { get; set; }
+    public int? total_frames { get; set; }
+    public double? elapsed_sec { get; set; }
     public int? return_code { get; set; }
     public string? stdout_path { get; set; }
     public string? stderr_path { get; set; }
-    public string? error { get; set; }
+    public string[]? log_tail { get; set; }
+    public string? error_message { get; set; }
 }
 ```
 
@@ -896,3 +1186,88 @@ logs/backend_jobs/<job_id>.stderr.log
 ```
 
 
+
+
+
+
+
+
+
+### C# ReID merge candidate workflow
+
+ReID ??? merge ?????????????????????????????? tracklet summary ???? manual identity tagging ???????? ReID embedding ???????
+
+fallback ??????????????????????torchreid/OSNet ??????? `requirements-reid.txt` ????????????????
+
+```powershell
+# ??????????????
+python extract_reid_embeddings.py `
+  --project projects/test-002 `
+  --run-name quick_test_300_s `
+  --method fallback `
+  --max-crops-per-tracklet 5 `
+  --min-tracklet-frames 10 `
+  --similarity-threshold 0.75
+```
+
+OSNet ?????:
+
+```powershell
+python -m pip install -r requirements-reid.txt
+python extract_reid_embeddings.py `
+  --project projects/test-002 `
+  --run-name quick_test_300_s `
+  --method torchreid `
+  --device cuda
+```
+
+??:
+
+- `cache/reid_embeddings.npz`
+- `cache/reid_tracklet_features.csv`
+- `outputs/reid_similarity_report.json`
+- `outputs/reid_similarity_matrix.png`
+- `outputs/reid_merge_candidates.json`
+- `outputs/reid_crops/<track_id>/*.jpg`
+
+backend API ??job??:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/reid-extract `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/test-002","run_name":"quick_test_300_s","method":"fallback","max_crops_per_tracklet":5,"similarity_threshold":0.75}'
+```
+
+????:
+
+```powershell
+curl "http://127.0.0.1:8765/runs/quick_test_300_s/reid/merge-candidates?project=projects/test-002"
+```
+
+C#??? `candidates` ?????????????????? `/tracklets/merge` ??? `/tracklets/assign` ??????
+
+- `track_id_a` / `track_id_b`
+- `crop_preview_a` / `crop_preview_b`
+- `similarity`
+- `recommendation`: `likely_same` / `possible` / `unlikely`
+- `reasons`
+- `already_assigned_identity_id_a` / `already_assigned_identity_id_b`
+- `team_label_match`
+- `temporal_overlap`
+
+??: team mismatch ? temporal overlap ????????merge?????????ReID??????????????C#????????????
+
+Python????????:
+
+```powershell
+python test_reid_merge_candidates.py `
+  --project projects/test-002 `
+  --run-name quick_test_300_s `
+  --method fallback
+```
+
+identity?????:
+
+```powershell
+python validate_identity.py --project projects/test-002 --run-name quick_test_300_s
+```

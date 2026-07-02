@@ -14,6 +14,14 @@ from src.backend.api_helpers import (
     load_reid_report,
     project_paths as backend_project_paths,
     sanitize_json,
+    standard_response,
+)
+from src.backend.tracklet_service import (
+    build_tracklet_summary,
+    get_or_build_contact_sheet,
+    get_tracklet,
+    get_tracklet_crops,
+    load_or_build_tracklet_summary,
 )
 from src.backend.identity_store import (
     assign_tracklet,
@@ -43,17 +51,16 @@ def api_response(
     success: bool,
     message: str = "",
     data: Any = None,
-    error: str | None = None,
+    error: str | dict[str, Any] | None = None,
     job_id: str | None = None,
 ) -> dict[str, Any]:
-    return {
-        "success": bool(success),
-        "message": message,
-        "data": sanitize_json(data),
-        "error": error,
-        "job_id": job_id,
-    }
-
+    if job_id:
+        if isinstance(data, dict):
+            data = dict(data)
+            data.setdefault("job_id", job_id)
+        else:
+            data = {"job_id": job_id, "job": data}
+    return standard_response(success=success, message=message, data=data, error=error)
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -260,7 +267,7 @@ def create_app():
             command.append("--disable-referee-filter")
         if payload.get("disable_team_filter"):
             command.append("--disable-team-filter")
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/tracking", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/tracking", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Tracking job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/analyze")
@@ -277,7 +284,7 @@ def create_app():
             ("sprint_min_duration_sec", "--sprint-min-duration-sec"),
         ]:
             add_optional(command, option, payload.get(key))
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/analyze", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/analyze", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Analyze job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/validate")
@@ -287,7 +294,7 @@ def create_app():
             return api_response(False, "project is required.", error="missing_project")
         command = command_base("validate_analysis.py") + ["--project", str(project_ref)]
         add_optional(command, "--run-name", payload.get("run_name"))
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/validate", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/validate", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Validation job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/match-analysis")
@@ -298,7 +305,7 @@ def create_app():
         command = command_base("analyze_match.py") + ["--project", str(project_ref)]
         add_optional(command, "--run-name", payload.get("run_name"))
         add_optional(command, "--max-possession-distance-m", payload.get("max_possession_distance_m"))
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/match-analysis", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/match-analysis", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Match analysis job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.get("/run/status")
@@ -311,6 +318,29 @@ def create_app():
     @app.get("/jobs")
     def list_jobs(limit: int = Query(100)) -> dict[str, Any]:
         return api_response(True, "Jobs loaded.", {"jobs": [jobs.job_to_dict(job) for job in jobs.list_jobs(limit=limit)]})
+
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str, include_logs: bool = Query(False)) -> dict[str, Any]:
+        data = jobs.get_job_dict(job_id, include_logs=include_logs)
+        if data is None:
+            return api_response(False, "Job not found.", error={"code": "job_not_found", "detail": job_id, "hint": "job_idを確認してください。"})
+        return api_response(True, "Job loaded.", data=data)
+
+    @app.get("/jobs/{job_id}/log")
+    def get_job_log(job_id: str, max_lines: int = Query(100)) -> dict[str, Any]:
+        lines = jobs.get_job_log(job_id, max_lines=max(1, min(1000, int(max_lines))))
+        if lines is None:
+            return api_response(False, "Job not found.", error={"code": "job_not_found", "detail": job_id, "hint": "job_idを確認してください。"})
+        return api_response(True, "Job log loaded.", {"job_id": job_id, "lines": lines, "line_count": len(lines)})
+
+    @app.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        ok = jobs.cancel_job(job_id)
+        if not ok:
+            return api_response(False, "Job not found.", error={"code": "job_not_found", "detail": job_id, "hint": "job_idを確認してください。"})
+        data = jobs.get_job_dict(job_id, include_logs=True)
+        return api_response(True, "Job cancel requested.", data=data)
 
     @app.get("/outputs/list")
     def outputs_list(project: str = Query(...), run_name: str | None = Query(None)) -> dict[str, Any]:
@@ -380,6 +410,58 @@ def create_app():
             return api_response(True, "Identity created.", identity)
         except Exception as exc:
             return api_response(False, "Identity could not be created.", error=str(exc))
+
+
+    @app.get("/runs/{run_name}/tracklets")
+    def tracklets_list(run_name: str, project: str = Query(...), rebuild: bool = Query(False)) -> dict[str, Any]:
+        try:
+            summary = build_tracklet_summary(project, run_name=run_name, generate_images=False, force=True) if rebuild else load_or_build_tracklet_summary(project, run_name=run_name, generate_images=False)
+            return api_response(True, "Tracklets loaded.", summary)
+        except Exception as exc:
+            return api_response(False, "Tracklets could not be loaded.", error=str(exc))
+
+    @app.get("/runs/{run_name}/tracklets/contact-sheet")
+    def tracklets_contact_sheet(
+        run_name: str,
+        project: str = Query(...),
+        return_path: bool = Query(True),
+        crop_count: int = Query(5),
+        force: bool = Query(False),
+    ):
+        try:
+            path = get_or_build_contact_sheet(project, run_name=run_name, crop_count=max(1, int(crop_count)), force=bool(force))
+            if path is None:
+                return api_response(False, "Contact sheet could not be generated.", error={"code": "contact_sheet_empty", "detail": "No tracklet crops are available.", "hint": "Run build_tracklet_summary.py or check all_tracks.csv/video_path."})
+            if return_path:
+                return api_response(True, "Tracklet contact sheet generated.", {"path": str(path)})
+            return FileResponse(path, media_type="image/png", filename=path.name)
+        except Exception as exc:
+            return api_response(False, "Tracklet contact sheet could not be generated.", error=str(exc))
+
+    @app.get("/runs/{run_name}/tracklets/{track_id}/crops")
+    def tracklet_crops(
+        run_name: str,
+        track_id: int,
+        project: str = Query(...),
+        crop_count: int = Query(5),
+        force: bool = Query(False),
+    ) -> dict[str, Any]:
+        try:
+            crops = get_tracklet_crops(project, run_name=run_name, track_id=int(track_id), crop_count=max(1, int(crop_count)), force=bool(force))
+            return api_response(True, "Tracklet crops loaded.", {"track_id": int(track_id), "crops": crops})
+        except Exception as exc:
+            return api_response(False, "Tracklet crops could not be loaded.", error=str(exc))
+
+    @app.get("/runs/{run_name}/tracklets/{track_id}")
+    def tracklet_detail(run_name: str, track_id: int, project: str = Query(...)) -> dict[str, Any]:
+        try:
+            summary = load_or_build_tracklet_summary(project, run_name=run_name, generate_images=False)
+            item = get_tracklet(summary, int(track_id))
+            if item is None:
+                return api_response(False, "Tracklet not found.", error={"code": "tracklet_not_found", "detail": str(track_id), "hint": "track_idとrun_nameを確認してください。"})
+            return api_response(True, "Tracklet loaded.", item)
+        except Exception as exc:
+            return api_response(False, "Tracklet could not be loaded.", error=str(exc))
 
     @app.post("/runs/{run_name}/tracklets/assign")
     def tracklets_assign(run_name: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
@@ -466,9 +548,9 @@ def create_app():
             return api_response(False, "Selected players could not be loaded.", error=str(exc))
 
     @app.post("/runs/{run_name}/selected-players")
-    def selected_players_set(run_name: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    def selected_players_set(run_name: str, project: str | None = Query(None), payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
         try:
-            project_ref = payload.get("project")
+            project_ref = project or payload.get("project")
             if not project_ref:
                 return api_response(False, "project is required.", error="missing_project")
             _, _, paths = backend_project_paths(project_ref, run_name)
@@ -483,9 +565,35 @@ def create_app():
         try:
             _, _, paths = backend_project_paths(project, run_name)
             report = load_reid_report(paths)
-            return api_response(True, "ReID merge candidates loaded.", {"candidates": report.get("merge_candidates") or [], "report": report})
+            outputs = report.get("outputs") or {}
+            data = {
+                "method": report.get("method"),
+                "candidate_count": int(report.get("merge_candidate_count") or len(report.get("merge_candidates") or [])),
+                "candidates": report.get("merge_candidates") or [],
+                "report_path": outputs.get("similarity_report_json") or str(paths["outputs_dir"] / "reid_similarity_report.json"),
+                "matrix_path": outputs.get("similarity_matrix_png"),
+                "crops_dir": outputs.get("reid_crops_dir"),
+                "report": report,
+            }
+            return api_response(True, "ReID merge candidates loaded.", data)
         except Exception as exc:
             return api_response(False, "ReID merge candidates could not be loaded.", error=str(exc))
+
+
+    @app.post("/run/build-tracklet-summary")
+    def run_build_tracklet_summary(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        project_ref = payload.get("project")
+        if not project_ref:
+            return api_response(False, "project is required.", error="missing_project")
+        command = command_base("build_tracklet_summary.py") + ["--project", str(project_ref)]
+        add_optional(command, "--run-name", payload.get("run_name"))
+        add_optional(command, "--crop-count", payload.get("crop_count"))
+        if payload.get("no_images"):
+            command.append("--no-images")
+        if payload.get("force"):
+            command.append("--force")
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/build-tracklet-summary", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
+        return api_response(True, "Build tracklet summary job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/standardize-tracks")
     def run_standardize_tracks(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
@@ -494,7 +602,7 @@ def create_app():
             return api_response(False, "project is required.", error="missing_project")
         command = command_base("standardize_all_tracks.py") + ["--project", str(project_ref)]
         add_optional(command, "--run-name", payload.get("run_name"))
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/standardize-tracks", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/standardize-tracks", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Standardize tracks job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/reid-extract")
@@ -505,16 +613,20 @@ def create_app():
         command = command_base("extract_reid_embeddings.py") + ["--project", str(project_ref)]
         for key, option in [
             ("run_name", "--run-name"),
+            ("method", "--method"),
             ("model_name", "--model-name"),
             ("device", "--device"),
             ("max_crops_per_tracklet", "--max-crops-per-tracklet"),
+            ("min_tracklet_frames", "--min-tracklet-frames"),
             ("min_confidence", "--min-confidence"),
             ("padding_ratio", "--padding-ratio"),
+            ("similarity_threshold", "--similarity-threshold"),
+            ("max_candidates", "--max-candidates"),
         ]:
             add_optional(command, option, payload.get(key))
         if payload.get("use_sam_crop"):
             command.append("--use-sam-crop")
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/reid-extract", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/reid-extract", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "ReID extraction job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/validate-match-analysis")
@@ -524,7 +636,7 @@ def create_app():
             return api_response(False, "project is required.", error="missing_project")
         command = command_base("validate_match_analysis.py") + ["--project", str(project_ref)]
         add_optional(command, "--run-name", payload.get("run_name"))
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/validate-match-analysis", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/validate-match-analysis", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Match validation job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     @app.post("/run/validate-identity")
@@ -534,7 +646,7 @@ def create_app():
             return api_response(False, "project is required.", error="missing_project")
         command = command_base("validate_identity.py") + ["--project", str(project_ref)]
         add_optional(command, "--run-name", payload.get("run_name"))
-        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/validate-identity", metadata={"project": project_ref, "run_name": payload.get("run_name")})
+        job = jobs.start_job(command, cwd=PROJECT_ROOT, name="run/validate-identity", metadata={"project": project_ref, "run_name": payload.get("run_name"), "max_frames": payload.get("max_frames")})
         return api_response(True, "Identity validation job started.", jobs.job_to_dict(job), job_id=job.job_id)
 
     return app
@@ -559,6 +671,14 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
+
+
+
+
+
 
 
 

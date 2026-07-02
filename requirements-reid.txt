@@ -1,2 +1,5 @@
+# Optional deep ReID dependencies.
+# The backend can still run ReID candidate extraction with --method fallback
+# without installing torchreid. Install this file only when testing OSNet.
 torchreid>=0.2.5
 torchvision

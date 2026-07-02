@@ -37,6 +37,62 @@ def sanitize_json(value: Any) -> Any:
     return value
 
 
+
+
+def make_error(code: str = "backend_error", detail: str = "", hint: str = "") -> dict[str, str]:
+    return {
+        "code": str(code or "backend_error"),
+        "detail": str(detail or ""),
+        "hint": str(hint or ""),
+    }
+
+
+def success_response(message: str = "", data: Any = None) -> dict[str, Any]:
+    return {
+        "success": True,
+        "message": message,
+        "data": sanitize_json(data if data is not None else {}),
+        "error": None,
+    }
+
+
+def error_response(
+    message: str = "",
+    code: str = "backend_error",
+    detail: str = "",
+    hint: str = "",
+) -> dict[str, Any]:
+    return {
+        "success": False,
+        "message": message,
+        "data": None,
+        "error": make_error(code=code, detail=detail, hint=hint),
+    }
+
+
+def standard_response(
+    success: bool,
+    message: str = "",
+    data: Any = None,
+    error: str | dict[str, Any] | None = None,
+    code: str | None = None,
+    hint: str = "",
+) -> dict[str, Any]:
+    if success:
+        return success_response(message=message, data=data)
+    if isinstance(error, dict):
+        return {
+            "success": False,
+            "message": message,
+            "data": None,
+            "error": {
+                "code": str(error.get("code") or code or "backend_error"),
+                "detail": str(error.get("detail") or ""),
+                "hint": str(error.get("hint") or hint or ""),
+            },
+        }
+    return error_response(message=message, code=code or str(error or "backend_error"), detail=str(error or ""), hint=hint)
+
 def project_paths(project_ref: str, run_name: str | None = None) -> tuple[dict[str, Any], Path, dict[str, Path]]:
     project, project_dir = load_project(project_ref)
     return project, project_dir, get_project_paths(project_dir, run_name=run_name)
@@ -142,6 +198,8 @@ def normalize_detection(row: Any, store: dict[str, Any], frame_index: int) -> di
         "identity_id": assignment.get("identity_id") if assignment else None,
         "identity_confidence": safe_float(assignment.get("confidence")) if assignment else None,
         "identity_source": assignment.get("source") if assignment else None,
+        "assignment_confidence": safe_float(assignment.get("confidence")) if assignment else None,
+        "assignment_source": assignment.get("source") if assignment else None,
         "player_name": identity.get("player_name") if identity else None,
         "jersey_number": identity.get("jersey_number") if identity else None,
     }
@@ -282,3 +340,5 @@ def load_reid_report(paths: dict[str, Path]) -> dict[str, Any]:
     if not report_path.exists():
         raise AppError("ReID report not found. Run /run/reid-extract first.")
     return json.loads(report_path.read_text(encoding="utf-8"))
+
+
