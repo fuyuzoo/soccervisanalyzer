@@ -1,4 +1,4 @@
-﻿# Soccer Player Tracker / Soccer Vision Analyzer
+# Soccer Player Tracker / Soccer Vision Analyzer
 
 固定カメラ1台のサッカー映像から、対象選手の追跡、選手分析、試合分析を行う研究・開発用MVPです。
 
@@ -611,3 +611,288 @@ git commit -m "Consolidate analysis platform and 8K workflow"
 git checkout main
 git merge feature/match-analysis-ai
 ```
+
+## Backend API for C# Frontend
+
+今後のフロントエンドは別リポジトリのC#アプリを主対象にします。このPythonリポジトリは解析バックエンドとして使います。
+
+既存CLIはそのまま残し、HTTP APIは内部で既存CLIをsubprocess実行します。長時間処理は `job_id` で管理し、C#側から `/run/status` をポーリングします。
+
+### Backend setup
+
+```powershell
+.\.venv\Scripts\activate
+python -m pip install -r requirements-backend.txt
+```
+
+### Backend start
+
+```powershell
+python backend_api.py --host 127.0.0.1 --port 8765
+```
+
+OpenAPI docs:
+
+- `http://127.0.0.1:8765/docs`
+- `http://127.0.0.1:8765/openapi.json`
+
+### Response format
+
+すべてのAPIは基本的に以下の形を返します。
+
+```json
+{
+  "success": true,
+  "message": "...",
+  "data": {},
+  "error": null,
+  "job_id": "..."
+}
+```
+
+### Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/health` | backend起動確認 |
+| GET | `/projects` | projects一覧 |
+| POST | `/projects/create` | project作成job開始 |
+| POST | `/project/open` | project.json読み込み |
+| POST | `/run/tracking` | tracking job開始 |
+| POST | `/run/analyze` | player analysis job開始 |
+| POST | `/run/validate` | validation job開始 |
+| POST | `/run/match-analysis` | match analysis job開始 |
+| GET | `/run/status` | job状態取得 |
+| GET/POST | `/outputs/list` | outputs配下のファイル一覧 |
+
+| GET | `/runs/{run_name}/frames/{frame_index}/detections?project=...` | フレームごとの検出結果JSON |
+| GET | `/runs/{run_name}/frames/{frame_index}/summary?project=...` | フレーム概要、人数、ball/possession概要 |
+| GET | `/runs/{run_name}/frames/{frame_index}/overlay?project=...` | bbox/identity描画済みフレーム画像 |
+| GET | `/runs/{run_name}/identities?project=...` | identity / tracklet割当一覧 |
+| POST | `/runs/{run_name}/identities/create` | 選手identity作成 |
+| POST | `/runs/{run_name}/tracklets/assign` | trackletをidentityへ割当 |
+| POST | `/runs/{run_name}/tracklets/unassign` | tracklet割当解除 |
+| POST | `/runs/{run_name}/tracklets/merge` | 複数trackletを同一identityへmerge記録 |
+| POST | `/runs/{run_name}/tracklets/split` | tracklet split履歴を記録 |
+| GET/POST | `/runs/{run_name}/selected-players` | single/multi/team/all解析対象の保存 |
+| POST | `/run/standardize-tracks` | all_tracks標準化job開始 |
+| POST | `/run/reid-extract` | ReID embedding抽出job開始 |
+| GET | `/runs/{run_name}/reid/merge-candidates?project=...` | ReID同一人物候補一覧 |
+| POST | `/run/validate-match-analysis` | match analysis検証job開始 |
+| POST | `/run/validate-identity` | identity割当検証job開始 |
+
+### Frame / identity data for C#
+
+C#フロントはrun完了後、以下の流れで途中結果や後処理結果を表示できます。
+
+1. `/runs/{run}/frames/{frame}/detections?project=...` でフレーム単位のJSONを取得
+2. `/runs/{run}/frames/{frame}/overlay?project=...&return_path=true` で描画済み画像パスを取得
+3. `/runs/{run}/identities?project=...` で選手タグとtracklet割当を取得
+4. `/runs/{run}/tracklets/assign` で `track_id` を選手名・背番号へ紐付け
+5. `/run/reid-extract` 実行後、`/runs/{run}/reid/merge-candidates?project=...` で同一人物候補を表示
+
+`detections` の主なフィールド:
+
+```json
+{
+  "track_id": 12,
+  "tracklet_id": 12,
+  "bbox": {"x1": 100, "y1": 200, "x2": 160, "y2": 320},
+  "team_label": "team_a",
+  "role_label": "player",
+  "target_score": 0.73,
+  "confidence": 0.81,
+  "identity_id": "id_xxxxx",
+  "player_name": "田中",
+  "jersey_number": "10"
+}
+```
+
+`identities.json` は `projects/<name>/runs/<run-name>/cache/identities.json` に保存されます。
+
+```json
+{
+  "identities": [
+    {"identity_id":"id_xxxxx","player_name":"田中","jersey_number":"10","team_label":"team_a"}
+  ],
+  "tracklet_assignments": [
+    {"track_id":12,"frame_start":0,"frame_end":300,"identity_id":"id_xxxxx","source":"manual"}
+  ],
+  "merge_history": [],
+  "split_history": []
+}
+```
+
+`selected_players.json` は将来の単独/複数/チーム解析選択用です。既存の `analyze_track.py` 挙動はまだ変更せず、C#側が選択状態を保存できる土台として扱います。
+
+ReIDはoptionalです。既存tracking decisionには使いません。利用する場合だけ以下を入れてください。
+
+```powershell
+python -m pip install -r requirements-reid.txt
+```
+
+ReID出力:
+
+- `cache/reid_embeddings.npz`
+- `cache/reid_tracklet_features.csv`
+- `outputs/reid_similarity_report.json`
+- `outputs/reid_similarity_matrix.png`
+- `outputs/tracklet_contact_sheet.png`
+
+SAMは引き続き診断/ crop品質改善用途です。`extract_reid_embeddings.py --use-sam-crop` は将来拡張用で、tracking decisionには接続しません。
+
+### curl examples
+
+Health:
+
+```powershell
+curl http://127.0.0.1:8765/health
+```
+
+List projects:
+
+```powershell
+curl http://127.0.0.1:8765/projects
+```
+
+Create project:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/projects/create `
+  -H "Content-Type: application/json" `
+  -d '{"name":"match_8k_001","video":"G:/a1/C1385.MP4","video_alias":"C1385"}'
+```
+
+Open project:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/project/open `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/match_8k_001"}'
+```
+
+Run tracking with existing target_profile:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/tracking `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/match_8k_001","run_name":"quick_test_300","preset":"quick_test_300","device":"cuda","start_frame":5760,"target_profile":"projects/match_8k_001/runs/baseline/cache/target_profile.json"}'
+```
+
+Check job:
+
+```powershell
+curl "http://127.0.0.1:8765/run/status?job_id=YOUR_JOB_ID&include_logs=true"
+```
+
+Analyze:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/analyze `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/match_8k_001","run_name":"quick_test_300"}'
+```
+
+Validate:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/validate `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/match_8k_001","run_name":"quick_test_300"}'
+```
+
+Match analysis:
+
+```powershell
+curl -X POST http://127.0.0.1:8765/run/match-analysis `
+  -H "Content-Type: application/json" `
+  -d '{"project":"projects/match_8k_001","run_name":"quick_test_300","max_possession_distance_m":12}'
+```
+
+List outputs:
+
+```powershell
+curl "http://127.0.0.1:8765/outputs/list?project=projects/match_8k_001&run_name=quick_test_300"
+```
+
+### C# HttpClient example
+
+```csharp
+using System.Net.Http.Json;
+
+var client = new HttpClient
+{
+    BaseAddress = new Uri("http://127.0.0.1:8765")
+};
+
+var health = await client.GetFromJsonAsync<ApiResponse<object>>("/health");
+
+var trackingPayload = new
+{
+    project = "projects/match_8k_001",
+    run_name = "quick_test_300",
+    preset = "quick_test_300",
+    device = "cuda",
+    start_frame = 5760,
+    target_profile = "projects/match_8k_001/runs/baseline/cache/target_profile.json"
+};
+
+var startResponse = await client.PostAsJsonAsync("/run/tracking", trackingPayload);
+var start = await startResponse.Content.ReadFromJsonAsync<ApiResponse<object>>();
+var jobId = start?.job_id;
+
+while (!string.IsNullOrWhiteSpace(jobId))
+{
+    await Task.Delay(1000);
+    var status = await client.GetFromJsonAsync<ApiResponse<JobStatus>>($"/run/status?job_id={jobId}");
+    if (status?.data?.status is "completed" or "failed")
+    {
+        break;
+    }
+}
+
+public sealed class ApiResponse<T>
+{
+    public bool success { get; set; }
+    public string? message { get; set; }
+    public T? data { get; set; }
+    public string? error { get; set; }
+    public string? job_id { get; set; }
+}
+
+public sealed class JobStatus
+{
+    public string? job_id { get; set; }
+    public string? status { get; set; }
+    public int? return_code { get; set; }
+    public string? stdout_path { get; set; }
+    public string? stderr_path { get; set; }
+    public string? error { get; set; }
+}
+```
+
+### ROI / target player selection from C#
+
+HTTP経由で `/run/tracking` を呼ぶ場合、OpenCVの `selectROI` ウィンドウを出すとC#側のUXと衝突しやすくなります。
+
+推奨フロー:
+
+1. C#側で動画フレームを表示する
+2. ユーザーが対象選手bboxをドラッグする
+3. C#側またはPython側で `target_profile.json` を作る
+4. `/run/tracking` に `target_profile` を渡す
+5. Python側はROI選択をスキップして追跡する
+
+どうしても従来のOpenCV ROI選択を使う場合だけ、`allow_interactive_roi=true` を渡します。
+
+### Job logs
+
+job情報とstdout/stderrは以下に保存されます。
+
+```text
+logs/backend_jobs/<job_id>.json
+logs/backend_jobs/<job_id>.stdout.log
+logs/backend_jobs/<job_id>.stderr.log
+```
+
+
