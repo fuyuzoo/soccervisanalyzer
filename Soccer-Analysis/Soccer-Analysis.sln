@@ -1,0 +1,31 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.13.35931.197 d17.13
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Soccer-Analysis", "Soccer-Analysis.csproj", "{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Debug|x64 = Debug|x64
+		Release|Any CPU = Release|Any CPU
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Debug|x64.ActiveCfg = Debug|x64
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Debug|x64.Build.0 = Debug|x64
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Release|x64.ActiveCfg = Release|x64
+		{F3F0B803-A097-4EA6-B929-AA0EDB0A8CB9}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {BC4A49DB-BF0A-4F39-8573-B72B68782CFC}
+	EndGlobalSection
+EndGlobal

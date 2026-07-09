@@ -24,3 +24,7 @@ logs/*
 *.mp4
 *.avi
 *.mov
+
+
+.vs/
+*.vsidx

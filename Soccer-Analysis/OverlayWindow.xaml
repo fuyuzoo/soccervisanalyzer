@@ -1,0 +1,11 @@
+﻿<Window x:Class="Soccer_Analysis.OverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Overlay" Width="800" Height="450"
+        AllowsTransparency="True" WindowStyle="None" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False">
+    <Canvas x:Name="overlayCanvas">
+        <Rectangle x:Name="trackingRect" Width="100" Height="100" 
+                   Stroke="Yellow" StrokeThickness="5" Fill="Transparent" />
+    </Canvas>
+</Window>
