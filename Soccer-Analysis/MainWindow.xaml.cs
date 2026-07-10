@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using LibVLCSharp.Shared;
 
@@ -26,7 +27,7 @@ namespace Soccer_Analysis
 
             // オーバーレイの表示と同期
             _overlay = new OverlayWindow(this);
-
+            _overlay.Show();      // ここで表示を開始する
             this.LocationChanged += (s, e) => Sync();
             this.SizeChanged += (s, e) => Sync();
 
@@ -77,6 +78,23 @@ namespace Soccer_Analysis
         #endregion
 
         #region イベントハンドラ
+        private void VideoScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            // 倍率の変更量（0.1ずつ変化）
+            double zoomDelta = e.Delta > 0 ? 0.1 : -0.1;
+
+            // 現在の倍率を取得して更新
+            double newScale = VideoScaleTransform.ScaleX + zoomDelta;
+
+            // 最小1倍、最大5倍に制限
+            if (newScale >= 1.0 && newScale <= 5.0)
+            {
+                VideoScaleTransform.ScaleX = newScale;
+                VideoScaleTransform.ScaleY = newScale;
+
+                e.Handled = true; // スクロールバーの勝手な移動を防ぐ
+            }
+        }
         private void MediaPlayer_TimeChanged(object ?sender, MediaPlayerTimeChangedEventArgs e)
         {
             Dispatcher.Invoke(() =>
