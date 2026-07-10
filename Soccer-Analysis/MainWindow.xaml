@@ -36,8 +36,6 @@
                           Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
-            <Button Grid.Row="2" Content="動画を選択して再生" Click="OpenVideoButton_Click" 
-                    HorizontalAlignment="Right" Padding="10" />
         </Grid>
     </Grid>
 </Window>
