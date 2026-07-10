@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("Soccer-Analysis")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+d6204ee24f4f258cf9373917ba021b5e328aa083")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+41506873a2c27b92fc3b85701d607e02289ecf28")]
 [assembly: System.Reflection.AssemblyProductAttribute("Soccer-Analysis")]
 [assembly: System.Reflection.AssemblyTitleAttribute("Soccer-Analysis")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

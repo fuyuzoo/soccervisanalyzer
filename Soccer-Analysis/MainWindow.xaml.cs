@@ -10,6 +10,8 @@ namespace Soccer_Analysis
         private LibVLC _libVLC;
         private LibVLCSharp.Shared.MediaPlayer _mediaPlayer;
         private OverlayWindow _overlay;
+        private bool _isProgressVisible = false;
+
         //スライダー操作制御用
         private bool isUserMovingSlider = false;
         public MainWindow()
@@ -24,7 +26,6 @@ namespace Soccer_Analysis
 
             // オーバーレイの表示と同期
             _overlay = new OverlayWindow(this);
-            _overlay.Show();
 
             this.LocationChanged += (s, e) => Sync();
             this.SizeChanged += (s, e) => Sync();
@@ -76,7 +77,7 @@ namespace Soccer_Analysis
         #endregion
 
         #region イベントハンドラ
-        private void MediaPlayer_TimeChanged(object sender, MediaPlayerTimeChangedEventArgs e)
+        private void MediaPlayer_TimeChanged(object ?sender, MediaPlayerTimeChangedEventArgs e)
         {
             Dispatcher.Invoke(() =>
             {
@@ -92,7 +93,7 @@ namespace Soccer_Analysis
             });
         }
 
-        private void MediaPlayer_LengthChanged(object sender, MediaPlayerLengthChangedEventArgs e)
+        private void MediaPlayer_LengthChanged(object ?sender, MediaPlayerLengthChangedEventArgs e)
         {
             Dispatcher.Invoke(() =>
             {
@@ -114,7 +115,31 @@ namespace Soccer_Analysis
             if (ofd.ShowDialog() == true)
             {
                 _mediaPlayer.Play(new Media(_libVLC, new Uri(ofd.FileName)));
+
+                // 動画選択後、ここで初めてオーバーレイを表示する
+                if (!_overlay.IsVisible)
+                {
+                    _overlay.Show();
+                }
+
+                // 自動的に進捗表示を有効化（ボタン操作不要）
+                _overlay.ToggleProgressDisplay(true);
+
+                string fileName = System.IO.Path.GetFileNameWithoutExtension(ofd.FileName);
+                _overlay.SetName(fileName);
             }
+        }
+
+        private void ToggleProgressButton_Click(object sender, RoutedEventArgs e)
+        {
+            _isProgressVisible = !_isProgressVisible;
+            _overlay.ToggleProgressDisplay(_isProgressVisible);
+        }
+
+        // 解析側からデータを受け取った際にこれを呼ぶ想定
+        public void OnAnalysisResultReceived(string result)
+        {
+            _overlay.UpdateProgressText(result);
         }
 
         protected override void OnClosed(EventArgs e)
