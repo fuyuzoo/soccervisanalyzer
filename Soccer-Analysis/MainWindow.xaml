@@ -15,7 +15,21 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <vlc:VideoView Grid.Row="0" x:Name="videoView" MouseLeftButtonDown="VideoPlayer_MouseLeftButtonDown"/>
+        <ScrollViewer Grid.Row="0" 
+              x:Name="VideoScrollViewer" 
+              HorizontalScrollBarVisibility="Hidden" 
+              VerticalScrollBarVisibility="Hidden"
+              Background="Black"
+              PreviewMouseWheel="VideoScrollViewer_PreviewMouseWheel">
+
+            <Grid x:Name="VideoContainer" RenderTransformOrigin="0.5,0.5">
+                <Grid.LayoutTransform>
+                    <ScaleTransform x:Name="VideoScaleTransform" ScaleX="1" ScaleY="1"/>
+                </Grid.LayoutTransform>
+
+                <vlc:VideoView x:Name="videoView" MouseLeftButtonDown="VideoPlayer_MouseLeftButtonDown"/>
+            </Grid>
+        </ScrollViewer>
 
         <Slider x:Name="timelineSlider" Grid.Row="1" Minimum="0" Margin="0,10" 
                 PreviewMouseLeftButtonDown="Slider_PreviewMouseLeftButtonDown"
