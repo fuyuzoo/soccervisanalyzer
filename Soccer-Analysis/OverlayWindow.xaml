@@ -4,8 +4,27 @@
         Title="Overlay" Width="800" Height="450"
         AllowsTransparency="True" WindowStyle="None" Background="Transparent"
         Topmost="True" ShowInTaskbar="False">
+
     <Canvas x:Name="overlayCanvas">
-        <Rectangle x:Name="trackingRect" Width="100" Height="100" 
-                   Stroke="Yellow" StrokeThickness="5" Fill="Transparent" />
+        <Button x:Name="menuButton"
+        Canvas.Left="10" 
+        Canvas.Top="10"
+        Width="40" Height="40" 
+        Background="Transparent" 
+        BorderThickness="0" 
+        Cursor="Hand"
+        Click="MenuButton_Click">
+            <Path Stroke="White" StrokeThickness="3" 
+          Data="M 0,5 L 20,5 M 0,15 L 20,15 M 0,25 L 20,25" />
+
+            <Button.ContextMenu>
+                <ContextMenu>
+                    <MenuItem Header="動画ファイルを開く" Click="OpenVideoButton_Click" />
+                    <MenuItem Header="設定" />
+                    <Separator />
+                    <MenuItem Header="閉じる" Click="Exit_Click" />
+                </ContextMenu>
+            </Button.ContextMenu>
+        </Button>
     </Canvas>
 </Window>

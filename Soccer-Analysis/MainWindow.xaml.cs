@@ -23,7 +23,7 @@ namespace Soccer_Analysis
             videoView.MediaPlayer = _mediaPlayer;
 
             // オーバーレイの表示と同期
-            _overlay = new OverlayWindow();
+            _overlay = new OverlayWindow(this);
             _overlay.Show();
 
             this.LocationChanged += (s, e) => Sync();
@@ -108,7 +108,7 @@ namespace Soccer_Analysis
             _overlay.Height = this.ActualHeight;
         }
 
-        private void OpenVideoButton_Click(object sender, RoutedEventArgs e)
+        public void OpenVideoButton_Click(object sender, RoutedEventArgs e)
         {
             var ofd = new Microsoft.Win32.OpenFileDialog();
             if (ofd.ShowDialog() == true)
