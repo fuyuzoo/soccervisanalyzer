@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Windows;
+using System.Windows.Media;
 using LibVLCSharp.Shared;
 
 namespace Soccer_Analysis
@@ -7,9 +8,10 @@ namespace Soccer_Analysis
     public partial class MainWindow : Window
     {
         private LibVLC _libVLC;
-        private MediaPlayer _mediaPlayer;
+        private LibVLCSharp.Shared.MediaPlayer _mediaPlayer;
         private OverlayWindow _overlay;
-
+        //スライダー操作制御用
+        private bool isUserMovingSlider = false;
         public MainWindow()
         {
             InitializeComponent();
@@ -17,7 +19,7 @@ namespace Soccer_Analysis
 
             // 4K安定再生用設定
             _libVLC = new LibVLC("--avcodec-hw=d3d11va", "--vout=d3d11");
-            _mediaPlayer = new MediaPlayer(_libVLC);
+            _mediaPlayer = new LibVLCSharp.Shared.MediaPlayer(_libVLC);
             videoView.MediaPlayer = _mediaPlayer;
 
             // オーバーレイの表示と同期
@@ -26,8 +28,78 @@ namespace Soccer_Analysis
 
             this.LocationChanged += (s, e) => Sync();
             this.SizeChanged += (s, e) => Sync();
+
+            _mediaPlayer.TimeChanged += MediaPlayer_TimeChanged;
+            _mediaPlayer.LengthChanged += MediaPlayer_LengthChanged;
+        }
+        #region 再生コントロール
+        private void PlayPause_Click(object sender, RoutedEventArgs e)
+        {
+            if (_mediaPlayer.Media == null) return;
+
+            if (_mediaPlayer.IsPlaying)
+            {
+                _mediaPlayer.Pause();
+                buttonPath.Data = Geometry.Parse("M 15,10 L 40,25 L 15,40 Z");
+            }
+            else
+            {
+                _mediaPlayer.Play();
+                buttonPath.Data = Geometry.Parse("M 15,10 L 25,10 L 25,40 L 15,40 Z M 30,10 L 40,10 L 40,40 L 30,40 Z");
+            }
+
+        }
+        private void Restart_Click(object sender, RoutedEventArgs e)
+        {
+            _mediaPlayer.Time = 0;
         }
 
+        private void Slider_PreviewMouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            isUserMovingSlider = true;
+        }
+        private void Slider_PreviewMouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            isUserMovingSlider = false;
+            _mediaPlayer.Time = (long)(timelineSlider.Value * 1000);
+        }
+
+        private void Slider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            // スライダーをドラッグ中ではなく、プログラム側からの更新なら何もしない（今回はPreviewMouseUpでシークするため）
+        }
+
+        private void VideoPlayer_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            _mediaPlayer.Pause();
+        }
+        #endregion
+
+        #region イベントハンドラ
+        private void MediaPlayer_TimeChanged(object sender, MediaPlayerTimeChangedEventArgs e)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (_mediaPlayer == null) return;
+
+                if (!isUserMovingSlider)
+                {
+                    timelineSlider.Value = e.Time / 1000.0;
+                }
+                var currentTime = TimeSpan.FromMilliseconds(e.Time);
+                var totalTime = TimeSpan.FromMilliseconds(_mediaPlayer.Length);
+                timeLabel.Text = $"{currentTime:mm\\:ss} / {totalTime:mm\\:ss}";
+            });
+        }
+
+        private void MediaPlayer_LengthChanged(object sender, MediaPlayerLengthChangedEventArgs e)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                timelineSlider.Maximum = e.Length / 1000.0;
+            });
+        }
+        #endregion
         private void Sync()
         {
             _overlay.Left = this.Left;
@@ -52,5 +124,6 @@ namespace Soccer_Analysis
             _libVLC.Dispose();
             base.OnClosed(e);
         }
+
     }
 }
